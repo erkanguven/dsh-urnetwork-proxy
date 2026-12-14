@@ -10,7 +10,25 @@ import {
   provisionHostedProxy,
   removeHostedClient,
 } from './urnetwork-api.js'
-import { isClientExpired, pushRecentLocation, toggleFavoriteLocation } from './index.js'
+import { isClientExpired, parseCloudflareTrace, parseIpInfoJson, pushRecentLocation, toggleFavoriteLocation } from './index.js'
+
+test('parseIpInfoJson and parseCloudflareTrace parse country and city cleanly', () => {
+  const ipinfo = parseIpInfoJson(JSON.stringify({
+    ip: '173.255.209.53',
+    city: 'Newark',
+    region: 'New Jersey',
+    country: 'us',
+    org: 'AS63949 Akamai Connected Cloud',
+  }))
+  assert.equal(ipinfo.ip, '173.255.209.53')
+  assert.equal(ipinfo.city, 'Newark')
+  assert.equal(ipinfo.countryCode, 'US')
+  assert.equal(ipinfo.org, 'AS63949 Akamai Connected Cloud')
+
+  const cf = parseCloudflareTrace('fl=12f\nip=194.163.145.56\nloc=fr\ntls=TLSv1.3\n')
+  assert.equal(cf.ip, '194.163.145.56')
+  assert.equal(cf.countryCode, 'FR')
+})
 
 test('pushRecentLocation deduplicates and caps list length', () => {
   const tr = { key: 'location:tr', kind: 'location', id: 'tr', name: 'Türkiye', countryCode: 'TR' }

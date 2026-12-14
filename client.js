@@ -58,6 +58,24 @@ window.__ModuleLoader__.load({
       return `${pad(hrs)}:${pad(mins)}:${pad(s)}`
     }
 
+    function countryNameFromCode(code) {
+      if (!code) return ''
+      try {
+        const display = new Intl.DisplayNames([navigator.language || 'en'], { type: 'region' })
+        return display.of(code.toUpperCase()) || code.toUpperCase()
+      } catch {
+        return code.toUpperCase()
+      }
+    }
+
+    function formatExitLocation(info) {
+      if (!info) return ''
+      const country = info.country || countryNameFromCode(info.countryCode)
+      const code = info.countryCode ? ` (${info.countryCode})` : ''
+      const parts = [info.city, country ? `${country}${code}` : ''].filter(Boolean)
+      return parts.join(', ')
+    }
+
     function GlobeIcon({ size = 18, dotColor = null }) {
       return h('span', {
         style: {
@@ -118,27 +136,29 @@ window.__ModuleLoader__.load({
       return h(GlobeIcon, { size: 18, dotColor })
     }
 
-    function cardStyle() {
+    function cardStyle(extra = {}) {
       return {
-        border: '1px solid var(--border-color, rgba(127,127,127,0.25))',
+        border: '1px solid var(--border-color, rgba(127,127,127,0.24))',
         borderRadius: '10px',
-        padding: '16px',
-        background: 'var(--bg-secondary, rgba(127,127,127,0.06))',
-        marginBottom: '14px',
+        padding: '12px 14px',
+        background: 'var(--bg-secondary, rgba(127,127,127,0.05))',
+        marginBottom: '10px',
+        ...extra,
       }
     }
 
     function buttonStyle(variant = 'default', disabled = false) {
       const base = {
-        padding: '7px 14px',
+        padding: '5px 11px',
         borderRadius: '7px',
-        fontSize: '13px',
+        fontSize: '12px',
         fontWeight: 500,
         cursor: disabled ? 'not-allowed' : 'pointer',
         opacity: disabled ? 0.55 : 1,
         border: '1px solid var(--border-color, rgba(127,127,127,0.3))',
         background: 'transparent',
         color: 'inherit',
+        whiteSpace: 'nowrap',
       }
       if (variant === 'primary') {
         return {
@@ -162,29 +182,29 @@ window.__ModuleLoader__.load({
       return {
         width: '100%',
         boxSizing: 'border-box',
-        padding: '8px 10px',
+        padding: '6px 10px',
         borderRadius: '7px',
         border: '1px solid var(--border-color, rgba(127,127,127,0.32))',
         background: 'var(--bg-primary, transparent)',
         color: 'inherit',
-        fontSize: '13px',
+        fontSize: '12.5px',
       }
     }
 
     function statTile(label, value, sub = null, accent = null) {
       return h('div', {
         style: {
-          padding: '8px 10px',
+          padding: '7px 10px',
           borderRadius: '8px',
-          border: '1px solid var(--border-color, rgba(127,127,127,0.2))',
+          border: '1px solid var(--border-color, rgba(127,127,127,0.18))',
           background: 'var(--bg-primary, rgba(127,127,127,0.04))',
           minWidth: 0,
         },
       },
-        h('div', { style: { fontSize: '11px', opacity: 0.68, marginBottom: '2px' } }, label),
+        h('div', { style: { fontSize: '10.5px', opacity: 0.65, marginBottom: '2px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, label),
         h('div', {
           style: {
-            fontSize: '13px',
+            fontSize: '12.5px',
             fontWeight: 600,
             color: accent || 'inherit',
             whiteSpace: 'nowrap',
@@ -192,7 +212,7 @@ window.__ModuleLoader__.load({
             textOverflow: 'ellipsis',
           },
         }, value),
-        sub ? h('div', { style: { fontSize: '11px', opacity: 0.62, marginTop: '1px' } }, sub) : null,
+        sub ? h('div', { style: { fontSize: '10.5px', opacity: 0.6, marginTop: '1px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, sub) : null,
       )
     }
 
@@ -413,6 +433,7 @@ window.__ModuleLoader__.load({
       const activeKey = status?.location?.key || 'best_available'
       const stats = status?.bridge?.stats || null
       const balance = status?.balance || null
+      const exitLocationLabel = formatExitLocation(exitIp)
 
       const badgeColor = !isEnabled
         ? '#64748b'
@@ -421,228 +442,211 @@ window.__ModuleLoader__.load({
         ? 'Direct (Off)'
         : (bridgeOk && status?.bridge?.hasUpstream
             ? `Active · ${status?.location?.name || 'Best Available'}`
-            : 'Fail-Closed (Bridge Error)')
+            : 'Fail-Closed (Error)')
 
       return h('div', {
         style: {
-          maxWidth: '720px',
+          maxWidth: '920px',
           margin: '0 auto',
-          padding: '24px 20px',
+          padding: '14px 18px',
           fontFamily: 'inherit',
-          overflowY: 'auto',
           height: '100%',
+          display: 'flex',
+          flexDirection: 'column',
           boxSizing: 'border-box',
+          overflow: 'hidden',
         },
       },
-        // Header
+        // Compact Top Header + Action Controls
         h('div', {
           style: {
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
-            gap: '12px',
-            marginBottom: '16px',
+            gap: '10px',
+            marginBottom: '10px',
             flexWrap: 'wrap',
+            flexShrink: 0,
           },
         },
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
-            h(GlobeIcon, { size: 22 }),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '9px' } },
+            h(GlobeIcon, { size: 20 }),
             h('div', null,
-              h('h2', { style: { margin: 0, fontSize: '18px', fontWeight: 600 } }, 'URnetwork Proxy'),
-              h('div', { style: { fontSize: '12px', opacity: 0.7 } },
-                status?.bridge?.url
-                  ? `Local bridge: ${status.bridge.url} (fail-closed)`
-                  : 'Local bridge not detected',
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+                h('h2', { style: { margin: 0, fontSize: '16px', fontWeight: 600 } }, 'URnetwork Proxy'),
+                h('span', {
+                  style: {
+                    padding: '2px 9px',
+                    borderRadius: '999px',
+                    fontSize: '11px',
+                    fontWeight: 600,
+                    color: '#fff',
+                    background: badgeColor,
+                  },
+                }, badgeLabel),
+              ),
+              h('div', { style: { fontSize: '11.5px', opacity: 0.68, marginTop: '1px' } },
+                [
+                  status?.bridge?.url ? `Bridge ${status.bridge.url} (fail-closed)` : 'Bridge not detected',
+                  status?.authenticated
+                    ? `Signed in${status.networkName ? ` · ${status.networkName}` : ''} (${status.tokenType === 'api_key' ? 'API key' : 'JWT'})`
+                    : 'Not signed in',
+                ].join(' · '),
               ),
             ),
           ),
-          h('span', {
-            style: {
-              padding: '4px 10px',
-              borderRadius: '999px',
-              fontSize: '12px',
-              fontWeight: 600,
-              color: '#fff',
-              background: badgeColor,
-            },
-          }, badgeLabel),
+          h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' } },
+            status?.authenticated
+              ? (isEnabled
+                  ? [
+                      h('button', {
+                        key: 'rotate',
+                        type: 'button',
+                        style: buttonStyle('default', Boolean(busy)),
+                        disabled: Boolean(busy),
+                        onClick: () => handleConnect(status?.location || BEST_AVAILABLE, true),
+                        title: 'Get a new exit IP in the current location',
+                      }, busy === 'rotate' ? 'Rotating…' : 'Rotate IP'),
+                      h('button', {
+                        key: 'off',
+                        type: 'button',
+                        style: buttonStyle('danger', Boolean(busy)),
+                        disabled: Boolean(busy),
+                        onClick: handleDisconnect,
+                      }, busy === 'disconnect' ? 'Stopping…' : 'Turn Off'),
+                    ]
+                  : h('button', {
+                      type: 'button',
+                      style: buttonStyle('primary', Boolean(busy)),
+                      disabled: Boolean(busy),
+                      onClick: () => handleConnect(status?.location || BEST_AVAILABLE, false),
+                    }, busy === 'connect' ? 'Connecting…' : 'Turn On'))
+              : null,
+            h('button', {
+              type: 'button',
+              style: buttonStyle('default', Boolean(busy)),
+              disabled: Boolean(busy),
+              onClick: handleCheckIp,
+            }, busy === 'ip' ? 'Checking…' : 'Check Exit IP'),
+          ),
         ),
 
-        // Error / Notice banners
+        // Inline Error / Notice banners
         error
           ? h('div', {
               style: {
-                padding: '10px 12px',
-                borderRadius: '8px',
+                padding: '7px 11px',
+                borderRadius: '7px',
                 background: 'rgba(239,68,68,0.12)',
                 border: '1px solid rgba(239,68,68,0.4)',
                 color: '#ef4444',
-                fontSize: '13px',
-                marginBottom: '12px',
+                fontSize: '12px',
+                marginBottom: '8px',
+                flexShrink: 0,
               },
             }, error)
           : null,
         notice
           ? h('div', {
               style: {
-                padding: '10px 12px',
-                borderRadius: '8px',
+                padding: '7px 11px',
+                borderRadius: '7px',
                 background: 'rgba(34,197,94,0.12)',
                 border: '1px solid rgba(34,197,94,0.4)',
                 color: '#22c55e',
-                fontSize: '13px',
-                marginBottom: '12px',
+                fontSize: '12px',
+                marginBottom: '8px',
+                flexShrink: 0,
               },
             }, notice)
           : null,
 
-        // Status & Controls Card
-        h('div', { style: cardStyle() },
-          h('div', {
-            style: {
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '10px',
-              flexWrap: 'wrap',
-            },
-          },
-            h('div', null,
-              h('div', { style: { fontWeight: 600, fontSize: '14px' } },
-                isEnabled ? 'Routing through URnetwork' : 'Direct Internet Connection',
-              ),
-              h('div', { style: { fontSize: '12px', opacity: 0.72, marginTop: '2px' } },
-                status?.authenticated
-                  ? `Signed in${status.networkName ? ` · ${status.networkName}` : ''} (${status.tokenType === 'api_key' ? 'API key' : 'JWT'})`
-                  : 'Not signed in',
-              ),
-            ),
-            h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
-              status?.authenticated
-                ? (isEnabled
-                    ? [
-                        h('button', {
-                          key: 'rotate',
-                          type: 'button',
-                          style: buttonStyle('default', Boolean(busy)),
-                          disabled: Boolean(busy),
-                          onClick: () => handleConnect(status?.location || BEST_AVAILABLE, true),
-                          title: 'Get a new exit IP in the current location',
-                        }, busy === 'rotate' ? 'Rotating…' : 'Rotate IP'),
-                        h('button', {
-                          key: 'off',
-                          type: 'button',
-                          style: buttonStyle('danger', Boolean(busy)),
-                          disabled: Boolean(busy),
-                          onClick: handleDisconnect,
-                        }, busy === 'disconnect' ? 'Disconnecting…' : 'Turn Off'),
-                      ]
-                    : h('button', {
-                        type: 'button',
-                        style: buttonStyle('primary', Boolean(busy)),
-                        disabled: Boolean(busy),
-                        onClick: () => handleConnect(status?.location || BEST_AVAILABLE, false),
-                      }, busy === 'connect' ? 'Connecting…' : 'Turn On'))
-                : null,
-              h('button', {
-                type: 'button',
-                style: buttonStyle('default', Boolean(busy)),
-                disabled: Boolean(busy),
-                onClick: handleCheckIp,
-              }, busy === 'ip' ? 'Checking…' : 'Check Exit IP'),
-            ),
-          ),
-
-          // Live Counters Strip
-          stats
-            ? h('div', {
-                style: {
-                  marginTop: '12px',
-                  paddingTop: '12px',
-                  borderTop: '1px solid var(--border-color, rgba(127,127,127,0.2))',
-                },
-              },
-                h('div', {
-                  style: {
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))',
-                    gap: '8px',
-                  },
-                },
-                  statTile(
-                    'Traffic (Proxied)',
-                    `↓ ${formatBytes(stats.bytesDown)} · ↑ ${formatBytes(stats.bytesUp)}`,
-                    `Today: ${formatBytes((stats.todayBytesDown || 0) + (stats.todayBytesUp || 0))}`,
-                  ),
-                  statTile(
-                    'Connections',
-                    `${stats.activeConnections} active · ${stats.requestsProxied} req`,
-                    stats.errors502 > 0 ? `502 errors: ${stats.errors502}` : `Direct: ${stats.requestsDirect}`,
-                    stats.errors502 > 0 ? '#ef4444' : null,
-                  ),
-                  statTile(
-                    'Uptime',
-                    formatDuration(stats.connectedSince, nowMs),
-                    isEnabled ? 'Fail-closed' : 'Idle',
-                  ),
-                  balance
-                    ? statTile(
-                        `URnetwork Quota (${balance.pro ? 'Pro' : 'Free'})`,
-                        formatBytes(balance.balanceBytes),
-                        'Remaining',
-                      )
-                    : null,
-                ),
-                h('div', {
-                  style: {
-                    display: 'flex',
-                    justifyContent: 'flex-end',
-                    marginTop: '6px',
-                  },
-                },
-                  h('button', {
-                    type: 'button',
-                    onClick: handleResetStats,
+        // Single-Row Telemetry & Exit IP Card
+        (stats || exitIp)
+          ? h('div', { style: cardStyle({ flexShrink: 0 }) },
+              stats
+                ? h('div', {
                     style: {
-                      background: 'none',
-                      border: 'none',
-                      color: 'inherit',
-                      opacity: 0.65,
-                      fontSize: '11px',
-                      cursor: 'pointer',
-                      padding: '2px 4px',
+                      display: 'grid',
+                      gridTemplateColumns: balance ? 'repeat(4, minmax(0, 1fr))' : 'repeat(3, minmax(0, 1fr))',
+                      gap: '8px',
                     },
-                  }, 'Reset counters'),
-                ),
-              )
-            : null,
+                  },
+                    statTile(
+                      'Traffic (Proxied)',
+                      `↓ ${formatBytes(stats.bytesDown)} · ↑ ${formatBytes(stats.bytesUp)}`,
+                      `Today: ${formatBytes((stats.todayBytesDown || 0) + (stats.todayBytesUp || 0))}`,
+                    ),
+                    statTile(
+                      'Connections',
+                      `${stats.activeConnections} active · ${stats.requestsProxied} req`,
+                      stats.errors502 > 0 ? `502 errors: ${stats.errors502}` : `Direct: ${stats.requestsDirect}`,
+                      stats.errors502 > 0 ? '#ef4444' : null,
+                    ),
+                    statTile(
+                      'Uptime',
+                      formatDuration(stats.connectedSince, nowMs),
+                      isEnabled ? 'Fail-closed' : 'Idle',
+                    ),
+                    balance
+                      ? statTile(
+                          `Quota (${balance.pro ? 'Pro' : 'Free'})`,
+                          formatBytes(balance.balanceBytes),
+                          'Remaining',
+                        )
+                      : null,
+                  )
+                : null,
 
-          exitIp
-            ? h('div', {
+              h('div', {
                 style: {
-                  marginTop: '10px',
-                  paddingTop: '10px',
-                  borderTop: '1px solid var(--border-color, rgba(127,127,127,0.2))',
-                  fontSize: '13px',
+                  marginTop: stats ? '8px' : 0,
+                  paddingTop: stats ? '8px' : 0,
+                  borderTop: stats ? '1px solid var(--border-color, rgba(127,127,127,0.18))' : 'none',
                   display: 'flex',
-                  gap: '16px',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '10px',
                   flexWrap: 'wrap',
+                  fontSize: '12px',
                 },
               },
-                h('span', null, h('strong', null, 'IP: '), exitIp.ip || 'unknown'),
-                exitIp.country || exitIp.countryCode
-                  ? h('span', null, h('strong', null, 'Location: '), [exitIp.city, exitIp.country || exitIp.countryCode].filter(Boolean).join(', '))
+                exitIp
+                  ? h('div', { style: { display: 'flex', gap: '14px', flexWrap: 'wrap', alignItems: 'center' } },
+                      h('span', null, h('strong', null, 'IP: '), exitIp.ip || 'unknown'),
+                      exitLocationLabel
+                        ? h('span', null, h('strong', null, 'Location: '), exitLocationLabel)
+                        : null,
+                      exitIp.org
+                        ? h('span', { style: { opacity: 0.72 } }, exitIp.org)
+                        : null,
+                      h('span', null, h('strong', null, 'Latency: '), `${exitIp.latencyMs} ms`),
+                    )
+                  : h('span', { style: { opacity: 0.58 } }, 'Click "Check Exit IP" to verify live IP & country.'),
+                stats
+                  ? h('button', {
+                      type: 'button',
+                      onClick: handleResetStats,
+                      style: {
+                        background: 'none',
+                        border: 'none',
+                        color: 'inherit',
+                        opacity: 0.65,
+                        fontSize: '11px',
+                        cursor: 'pointer',
+                        padding: '2px 4px',
+                      },
+                    }, 'Reset counters')
                   : null,
-                h('span', null, h('strong', null, 'Latency: '), `${exitIp.latencyMs} ms`),
-              )
-            : null,
-        ),
+              ),
+            )
+          : null,
 
         // Auth Card (when not signed in)
         !status?.authenticated
-          ? h('div', { style: cardStyle() },
-              h('div', { style: { fontWeight: 600, fontSize: '14px', marginBottom: '10px' } }, 'Connect URnetwork Account'),
-              h('div', { style: { display: 'flex', gap: '8px', marginBottom: '10px' } },
+          ? h('div', { style: cardStyle({ flexShrink: 0 }) },
+              h('div', { style: { fontWeight: 600, fontSize: '13.5px', marginBottom: '8px' } }, 'Connect URnetwork Account'),
+              h('div', { style: { display: 'flex', gap: '6px', marginBottom: '8px' } },
                 h('button', {
                   type: 'button',
                   style: buttonStyle(authMode === 'apiKey' ? 'primary' : 'default'),
@@ -669,27 +673,45 @@ window.__ModuleLoader__.load({
                   disabled: Boolean(busy) || !credential.trim(),
                 }, busy === 'auth' ? 'Signing in…' : 'Save'),
               ),
-              h('div', { style: { fontSize: '12px', opacity: 0.7, marginTop: '8px' } },
+              h('div', { style: { fontSize: '11.5px', opacity: 0.68, marginTop: '6px' } },
                 'Credentials are stored with 0600 permissions under $DSH_HOME and never exposed to shell env vars.',
               ),
             )
           : null,
 
-        // Location Picker Card (when signed in)
+        // Location Picker Card (fills remaining viewport cleanly, internal scroll only)
         status?.authenticated
-          ? h('div', { style: cardStyle() },
+          ? h('div', {
+              style: cardStyle({
+                flex: '1 1 auto',
+                minHeight: 0,
+                marginBottom: 0,
+                display: 'flex',
+                flexDirection: 'column',
+              }),
+            },
               h('div', {
                 style: {
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
-                  marginBottom: '10px',
+                  marginBottom: '8px',
                   gap: '8px',
                   flexWrap: 'wrap',
+                  flexShrink: 0,
                 },
               },
-                h('div', { style: { fontWeight: 600, fontSize: '14px' } }, 'Exit Location'),
-                h('div', { style: { display: 'flex', gap: '8px' } },
+                h('div', { style: { fontWeight: 600, fontSize: '13.5px' } }, 'Exit Location'),
+                h('div', { style: { display: 'flex', gap: '6px', flex: '1 1 220px', maxWidth: '380px' } },
+                  h('input', {
+                    type: 'search',
+                    value: search,
+                    onChange: (e) => setSearch(e.target.value),
+                    placeholder: 'Search country or city…',
+                    style: inputStyle(),
+                  }),
+                ),
+                h('div', { style: { display: 'flex', gap: '6px' } },
                   h('button', {
                     type: 'button',
                     style: buttonStyle('default', Boolean(busy)),
@@ -712,7 +734,8 @@ window.__ModuleLoader__.load({
                       display: 'flex',
                       flexWrap: 'wrap',
                       gap: '6px',
-                      marginBottom: '10px',
+                      marginBottom: '8px',
+                      flexShrink: 0,
                     },
                   },
                     ...quickChips.map(({ loc, kind }) => {
@@ -723,9 +746,9 @@ window.__ModuleLoader__.load({
                         disabled: Boolean(busy),
                         onClick: () => handleConnect(loc, active),
                         style: {
-                          padding: '4px 10px',
+                          padding: '3px 9px',
                           borderRadius: '999px',
-                          fontSize: '12px',
+                          fontSize: '11.5px',
                           fontWeight: 500,
                           cursor: busy ? 'not-allowed' : 'pointer',
                           border: active
@@ -735,34 +758,29 @@ window.__ModuleLoader__.load({
                           color: 'inherit',
                           display: 'inline-flex',
                           alignItems: 'center',
-                          gap: '5px',
+                          gap: '4px',
                         },
                       },
-                        h('span', { style: { opacity: kind === 'favorite' ? 1 : 0.65 } }, kind === 'favorite' ? '★' : '↺'),
+                        h('span', { style: { color: kind === 'favorite' ? '#eab308' : 'inherit', opacity: kind === 'favorite' ? 1 : 0.65 } }, kind === 'favorite' ? '★' : '↺'),
                         h('span', null, loc.name),
                       )
                     }),
                   )
                 : null,
 
-              h('input', {
-                type: 'search',
-                value: search,
-                onChange: (e) => setSearch(e.target.value),
-                placeholder: 'Search country or city (e.g. Germany, US, Netherlands)…',
-                style: { ...inputStyle(), marginBottom: '10px' },
-              }),
-
+              // Compact 2-column scrollable grid of locations
               h('div', {
                 style: {
-                  maxHeight: '320px',
+                  flex: '1 1 auto',
+                  minHeight: 0,
                   overflowY: 'auto',
-                  display: 'flex',
-                  flexDirection: 'column',
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))',
                   gap: '6px',
+                  alignContent: 'start',
                 },
               },
-                // Best Available row
+                // Best Available tile
                 h('button', {
                   type: 'button',
                   disabled: Boolean(busy),
@@ -771,7 +789,7 @@ window.__ModuleLoader__.load({
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
-                    padding: '9px 12px',
+                    padding: '7px 10px',
                     borderRadius: '7px',
                     border: activeKey === 'best_available'
                       ? '1px solid #2563eb'
@@ -780,12 +798,12 @@ window.__ModuleLoader__.load({
                     color: 'inherit',
                     cursor: busy ? 'not-allowed' : 'pointer',
                     textAlign: 'left',
-                    fontSize: '13px',
+                    fontSize: '12.5px',
                   },
                 },
                   h('span', { style: { fontWeight: 500 } }, 'Best Available (Auto)'),
-                  h('span', { style: { fontSize: '12px', opacity: 0.7 } },
-                    activeKey === 'best_available' && isEnabled ? 'Active' : 'Select',
+                  h('span', { style: { fontSize: '11px', opacity: 0.7 } },
+                    activeKey === 'best_available' && isEnabled ? 'Active' : 'Auto',
                   ),
                 ),
 
@@ -807,7 +825,7 @@ window.__ModuleLoader__.load({
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'space-between',
-                      padding: '8px 12px',
+                      padding: '7px 10px',
                       borderRadius: '7px',
                       border: selected
                         ? '1px solid #2563eb'
@@ -815,10 +833,11 @@ window.__ModuleLoader__.load({
                       background: selected ? 'rgba(37,99,235,0.12)' : 'transparent',
                       color: 'inherit',
                       cursor: busy ? 'not-allowed' : 'pointer',
-                      fontSize: '13px',
+                      fontSize: '12.5px',
+                      minWidth: 0,
                     },
                   },
-                    h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
+                    h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', minWidth: 0, overflow: 'hidden' } },
                       h('button', {
                         type: 'button',
                         onClick: (e) => handleToggleFavorite(e, loc),
@@ -830,18 +849,19 @@ window.__ModuleLoader__.load({
                           padding: '0 2px',
                           cursor: 'pointer',
                           color: isFav ? '#eab308' : 'inherit',
-                          opacity: isFav ? 1 : 0.45,
-                          fontSize: '14px',
+                          opacity: isFav ? 1 : 0.42,
+                          fontSize: '13px',
                           lineHeight: 1,
+                          flexShrink: 0,
                         },
                       }, isFav ? '★' : '☆'),
-                      h('span', { style: { fontWeight: 500 } }, loc.name),
+                      h('span', { style: { fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, loc.name),
                       loc.countryCode
-                        ? h('span', { style: { fontSize: '11px', opacity: 0.65 } }, loc.countryCode)
+                        ? h('span', { style: { fontSize: '10.5px', opacity: 0.62, flexShrink: 0 } }, loc.countryCode)
                         : null,
                     ),
-                    h('span', { style: { fontSize: '12px', opacity: 0.7 } },
-                      loc.providerCount ? `${loc.providerCount} providers` : (selected && isEnabled ? 'Active' : ''),
+                    h('span', { style: { fontSize: '11px', opacity: 0.68, flexShrink: 0, marginLeft: '6px' } },
+                      loc.providerCount ? `${loc.providerCount}` : (selected && isEnabled ? 'Active' : ''),
                     ),
                   )
                 }),

@@ -139,17 +139,39 @@ export async function bridgeControlRequest(path, { method = 'GET', body = null }
   })
 }
 
-/**
- * Probes https://ur.io/ip explicitly through the local HTTP proxy bridge
- * so the returned IP matches actual egress through the bridge.
- */
-export function probeExitIpViaBridge(bridgeUrlStr, timeoutMs = 15_000) {
-  const startedAt = Date.now()
+export function parseIpInfoJson(body) {
+  const parsed = JSON.parse(body)
+  if (!parsed || typeof parsed !== 'object' || !parsed.ip) return null
+  return {
+    ip: String(parsed.ip),
+    city: typeof parsed.city === 'string' ? parsed.city : '',
+    region: typeof parsed.region === 'string' ? parsed.region : '',
+    countryCode: typeof parsed.country === 'string' ? parsed.country.toUpperCase() : '',
+    org: typeof parsed.org === 'string' ? parsed.org : '',
+    source: 'ipinfo.io',
+  }
+}
+
+export function parseCloudflareTrace(body) {
+  const map = {}
+  for (const line of String(body || '').split('\n')) {
+    const eq = line.indexOf('=')
+    if (eq > 0) map[line.slice(0, eq).trim()] = line.slice(eq + 1).trim()
+  }
+  if (!map.ip) return null
+  return {
+    ip: map.ip,
+    city: '',
+    region: '',
+    countryCode: map.loc && map.loc !== 'XX' ? map.loc.toUpperCase() : '',
+    org: '',
+    source: 'cloudflare',
+  }
+}
+
+function httpsGetViaBridge(bridgeUrlStr, { host, port = 443, path, accept = '*/*' }, timeoutMs = 10_000) {
   return new Promise((resolve, reject) => {
     const bridge = bridgeUrlStr ? new URL(bridgeUrlStr) : null
-    const targetHost = 'ur.io'
-    const targetPort = 443
-
     let settled = false
     const done = (err, value) => {
       if (settled) return
@@ -160,16 +182,16 @@ export function probeExitIpViaBridge(bridgeUrlStr, timeoutMs = 15_000) {
     }
 
     const timer = setTimeout(() => {
-      done(new Error(`Exit IP check timed out after ${timeoutMs}ms`))
+      done(new Error(`Request to ${host}${path} timed out after ${timeoutMs}ms`))
     }, timeoutMs)
 
     const runTlsGet = (socket) => {
-      const tlsSock = tls.connect({ socket, servername: targetHost }, () => {
+      const tlsSock = tls.connect({ socket, servername: host }, () => {
         const reqLines = [
-          'GET /ip HTTP/1.1',
-          `Host: ${targetHost}`,
-          'Accept: application/json',
-          'User-Agent: dsh-urnetwork-proxy/0.1.0',
+          `GET ${path} HTTP/1.1`,
+          `Host: ${host}`,
+          `Accept: ${accept}`,
+          'User-Agent: dsh-urnetwork-proxy/0.2.0',
           'Connection: close',
           '',
           '',
@@ -182,33 +204,21 @@ export function probeExitIpViaBridge(bridgeUrlStr, timeoutMs = 15_000) {
       tlsSock.on('end', () => {
         const raw = Buffer.concat(chunks).toString('utf8')
         const sep = raw.indexOf('\r\n\r\n')
-        if (sep === -1) return done(new Error('Malformed HTTP response from ur.io/ip'))
+        if (sep === -1) return done(new Error(`Malformed HTTP response from ${host}`))
         const head = raw.slice(0, sep)
         const body = raw.slice(sep + 4).trim()
         const statusMatch = /^HTTP\/\d+\.\d+\s+(\d+)/.exec(head)
         const statusCode = statusMatch ? Number(statusMatch[1]) : 0
         if (statusCode < 200 || statusCode >= 300) {
-          return done(new Error(`ur.io/ip returned HTTP ${statusCode}`))
+          return done(new Error(`${host} returned HTTP ${statusCode}`))
         }
-        let parsed = {}
-        try {
-          parsed = JSON.parse(body)
-        } catch {
-          parsed = { ip: body.split(/\s+/)[0] || '' }
-        }
-        done(null, {
-          ip: parsed.ip || parsed.client_address || '',
-          country: parsed.country || parsed.country_name || '',
-          countryCode: parsed.country_code || '',
-          city: parsed.city || '',
-          latencyMs: Date.now() - startedAt,
-        })
+        done(null, body)
       })
       tlsSock.on('error', (err) => done(err))
     }
 
     if (!bridge) {
-      const direct = net.connect({ host: targetHost, port: targetPort }, () => runTlsGet(direct))
+      const direct = net.connect({ host, port }, () => runTlsGet(direct))
       direct.on('error', (err) => done(err))
       return
     }
@@ -217,7 +227,7 @@ export function probeExitIpViaBridge(bridgeUrlStr, timeoutMs = 15_000) {
       host: bridge.hostname,
       port: Number(bridge.port) || 80,
     }, () => {
-      sock.write(`CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\n\r\n`)
+      sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n\r\n`)
     })
 
     let buf = Buffer.alloc(0)
@@ -245,6 +255,39 @@ export function probeExitIpViaBridge(bridgeUrlStr, timeoutMs = 15_000) {
     sock.on('data', onConnectData)
     sock.on('error', (err) => done(err))
   })
+}
+
+/**
+ * Probes exit IP + country/city explicitly through the local HTTP proxy bridge.
+ * Primary: https://ipinfo.io/json (IP + city + country + org)
+ * Fallback: https://www.cloudflare.com/cdn-cgi/trace (IP + country, no rate limit)
+ */
+export async function probeExitIpViaBridge(bridgeUrlStr, timeoutMs = 12_000) {
+  const startedAt = Date.now()
+  try {
+    const body = await httpsGetViaBridge(
+      bridgeUrlStr,
+      { host: 'ipinfo.io', path: '/json', accept: 'application/json' },
+      timeoutMs,
+    )
+    const info = parseIpInfoJson(body)
+    if (info) return { ...info, latencyMs: Date.now() - startedAt }
+  } catch (primaryErr) {
+    // If the local bridge itself failed closed (502), surface immediately.
+    if (/Proxy bridge returned HTTP 502/i.test(String(primaryErr?.message || ''))) {
+      throw primaryErr
+    }
+  }
+
+  const cfStarted = Date.now()
+  const traceBody = await httpsGetViaBridge(
+    bridgeUrlStr,
+    { host: 'www.cloudflare.com', path: '/cdn-cgi/trace', accept: 'text/plain' },
+    timeoutMs,
+  )
+  const cfInfo = parseCloudflareTrace(traceBody)
+  if (!cfInfo) throw new Error('Could not determine exit IP from ipinfo.io or Cloudflare trace')
+  return { ...cfInfo, latencyMs: Date.now() - cfStarted }
 }
 
 export function isClientExpired(client, skewMs = 120_000) {
