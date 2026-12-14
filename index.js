@@ -720,14 +720,21 @@ export function apply(ctx) {
       if (!admit(req, res)) return
       await initPromise
       try {
-        const result = await withLock(async () => {
+        const { bridgeInfo, status } = await withLock(async () => {
           // Keep activeClient cached so re-enabling does not consume Free create quota.
           state.enabled = false
           await saveState()
-          const bridgeInfo = await pushStateToBridge()
-          return publicStatus(bridgeInfo)
+          const info = await pushStateToBridge()
+          return { bridgeInfo: info, status: publicStatus(info) }
         })
-        sendJson(res, 200, result)
+        if (!bridgeInfo?.available || bridgeInfo?.ok === false) {
+          return sendJson(res, 502, {
+            ...status,
+            ok: false,
+            error: bridgeInfo?.error || 'Local proxy bridge did not confirm disconnect',
+          })
+        }
+        sendJson(res, 200, status)
       } catch (err) {
         sendJson(res, 500, { ok: false, error: String(err?.message || err) })
       }
