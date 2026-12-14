@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import {
   fetchProviderLocations,
   fetchSubscriptionBalance,
+  listActiveProxies,
   loginWithAuthCode,
   provisionHostedProxy,
   removeHostedClient,
@@ -659,11 +660,25 @@ export function apply(ctx) {
             // Pro-friendly order: provision new client first for zero-downtime switch.
             nextClient = await provisionHostedProxy(auth.token, targetLocation)
           } catch (err) {
-            // Free plan allows 1 active hosted proxy: release old client and retry once.
-            if (err?.clientLimit && previousClient?.clientId) {
-              await removeHostedClient(auth.token, previousClient.clientId)
-              releasedPrevious = true
-              nextClient = await provisionHostedProxy(auth.token, targetLocation)
+            // Free plan allows 1 active hosted proxy: release previous or orphaned
+            // dsh-urnetwork-proxy clients (e.g. after a dsh_home wipe) and retry once.
+            if (err?.clientLimit) {
+              if (previousClient?.clientId) {
+                await removeHostedClient(auth.token, previousClient.clientId)
+                releasedPrevious = true
+                nextClient = await provisionHostedProxy(auth.token, targetLocation)
+              } else {
+                const active = await listActiveProxies(auth.token)
+                const orphaned = active.filter((c) => c.description === 'dsh-urnetwork-proxy')
+                if (orphaned.length > 0) {
+                  for (const item of orphaned) {
+                    await removeHostedClient(auth.token, item.clientId)
+                  }
+                  nextClient = await provisionHostedProxy(auth.token, targetLocation)
+                } else {
+                  throw err
+                }
+              }
             } else {
               throw err
             }

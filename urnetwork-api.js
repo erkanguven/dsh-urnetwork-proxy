@@ -274,6 +274,26 @@ export async function removeHostedClient(token, clientId, opts = {}) {
   }
 }
 
+export async function listActiveProxies(token, opts = {}) {
+  if (!token) return []
+  try {
+    const { status, data } = await apiRequest('/network/proxies', {
+      method: 'GET',
+      token,
+      ...opts,
+    })
+    if (status < 200 || status >= 300 || !Array.isArray(data?.clients)) return []
+    return data.clients
+      .map((c) => ({
+        clientId: typeof c?.client_id === 'string' ? c.client_id : '',
+        description: typeof c?.description === 'string' ? c.description : '',
+      }))
+      .filter((c) => c.clientId)
+  } catch {
+    return []
+  }
+}
+
 export async function fetchSubscriptionBalance(token, opts = {}) {
   if (!token) return null
   try {
