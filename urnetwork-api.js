@@ -273,3 +273,23 @@ export async function removeHostedClient(token, clientId, opts = {}) {
     return false
   }
 }
+
+export async function fetchSubscriptionBalance(token, opts = {}) {
+  if (!token) return null
+  try {
+    const { status, data } = await apiRequest('/subscription/balance', {
+      method: 'GET',
+      token,
+      ...opts,
+    })
+    if (status < 200 || status >= 300 || !data || typeof data !== 'object') return null
+    const balanceBytes = Number(data.balance_byte_count)
+    if (!Number.isFinite(balanceBytes)) return null
+    const pro =
+      (Array.isArray(data.active_transfer_balances) && data.active_transfer_balances.some((b) => b?.pro === true))
+      || (typeof data.current_subscription?.plan === 'string' && data.current_subscription.plan.toLowerCase() === 'supporter')
+    return { balanceBytes, pro }
+  } catch {
+    return null
+  }
+}

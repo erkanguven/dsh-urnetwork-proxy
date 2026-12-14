@@ -40,6 +40,24 @@ window.__ModuleLoader__.load({
       return data
     }
 
+    function formatBytes(n) {
+      const v = Number(n) || 0
+      if (v < 1024) return `${v} B`
+      if (v < 1024 ** 2) return `${(v / 1024).toFixed(1)} KB`
+      if (v < 1024 ** 3) return `${(v / 1024 ** 2).toFixed(1)} MB`
+      return `${(v / 1024 ** 3).toFixed(2)} GB`
+    }
+
+    function formatDuration(sinceMs, nowMs) {
+      if (!sinceMs) return '—'
+      const sec = Math.max(0, Math.floor((nowMs - sinceMs) / 1000))
+      const hrs = Math.floor(sec / 3600)
+      const mins = Math.floor((sec % 3600) / 60)
+      const s = sec % 60
+      const pad = (x) => String(x).padStart(2, '0')
+      return `${pad(hrs)}:${pad(mins)}:${pad(s)}`
+    }
+
     function GlobeIcon({ size = 18, dotColor = null }) {
       return h('span', {
         style: {
@@ -153,6 +171,31 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function statTile(label, value, sub = null, accent = null) {
+      return h('div', {
+        style: {
+          padding: '8px 10px',
+          borderRadius: '8px',
+          border: '1px solid var(--border-color, rgba(127,127,127,0.2))',
+          background: 'var(--bg-primary, rgba(127,127,127,0.04))',
+          minWidth: 0,
+        },
+      },
+        h('div', { style: { fontSize: '11px', opacity: 0.68, marginBottom: '2px' } }, label),
+        h('div', {
+          style: {
+            fontSize: '13px',
+            fontWeight: 600,
+            color: accent || 'inherit',
+            whiteSpace: 'nowrap',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+          },
+        }, value),
+        sub ? h('div', { style: { fontSize: '11px', opacity: 0.62, marginTop: '1px' } }, sub) : null,
+      )
+    }
+
     function URnetworkPanel() {
       const [status, setStatus] = React.useState(sharedStatus)
       const [locations, setLocations] = React.useState([])
@@ -163,10 +206,11 @@ window.__ModuleLoader__.load({
       const [error, setError] = React.useState('')
       const [notice, setNotice] = React.useState('')
       const [exitIp, setExitIp] = React.useState(null)
+      const [nowMs, setNowMs] = React.useState(Date.now())
 
-      const loadStatus = React.useCallback(async () => {
+      const loadStatus = React.useCallback(async (refresh = false) => {
         try {
-          const s = await apiFetch('/status')
+          const s = await apiFetch(`/status${refresh ? '?refresh=1' : ''}`)
           setStatus(s)
           setSharedStatus(s)
           return s
@@ -185,13 +229,34 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      const probeExitIpSilent = React.useCallback(async () => {
+        try {
+          const info = await apiFetch('/ip')
+          setExitIp(info)
+        } catch {
+          // Leave exitIp unchanged on background probe failure
+        }
+      }, [])
+
       React.useEffect(() => {
         let mounted = true
-        loadStatus().then((s) => {
+        loadStatus(false).then((s) => {
           if (mounted && s?.authenticated) loadLocations(false)
         })
-        return () => { mounted = false }
+        const pollId = setInterval(() => {
+          if (mounted) loadStatus(false)
+        }, 5000)
+        return () => {
+          mounted = false
+          clearInterval(pollId)
+        }
       }, [loadStatus, loadLocations])
+
+      React.useEffect(() => {
+        if (!status?.bridge?.stats?.connectedSince) return undefined
+        const id = setInterval(() => setNowMs(Date.now()), 1000)
+        return () => clearInterval(id)
+      }, [status?.bridge?.stats?.connectedSince])
 
       const handleAuth = async (e) => {
         e.preventDefault()
@@ -218,7 +283,7 @@ window.__ModuleLoader__.load({
 
       const handleConnect = async (location, forceNew = false) => {
         if (busy) return
-        setBusy('connect')
+        setBusy(forceNew ? 'rotate' : 'connect')
         setError('')
         setNotice('')
         try {
@@ -229,7 +294,12 @@ window.__ModuleLoader__.load({
           setStatus(next)
           setSharedStatus(next)
           setExitIp(null)
-          setNotice(`Connected: ${next.location?.name || 'Best Available'}`)
+          setNotice(
+            forceNew
+              ? `Rotated IP: ${next.location?.name || 'Best Available'}`
+              : `Connected: ${next.location?.name || 'Best Available'}`,
+          )
+          void probeExitIpSilent()
         } catch (err) {
           setError(err.message)
         } finally {
@@ -252,6 +322,32 @@ window.__ModuleLoader__.load({
           setError(err.message)
         } finally {
           setBusy('')
+        }
+      }
+
+      const handleToggleFavorite = async (e, loc) => {
+        e.stopPropagation()
+        if (busy) return
+        try {
+          const next = await apiFetch('/favorites', {
+            method: 'POST',
+            body: JSON.stringify({ location: loc }),
+          })
+          setStatus(next)
+          setSharedStatus(next)
+        } catch (err) {
+          setError(err.message)
+        }
+      }
+
+      const handleResetStats = async () => {
+        if (busy) return
+        try {
+          const next = await apiFetch('/stats/reset', { method: 'POST', body: '{}' })
+          setStatus(next)
+          setSharedStatus(next)
+        } catch (err) {
+          setError(err.message)
         }
       }
 
@@ -288,6 +384,19 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const favoriteKeys = React.useMemo(
+        () => new Set((status?.favorites || []).map((f) => f.key)),
+        [status?.favorites],
+      )
+
+      const quickChips = React.useMemo(() => {
+        const favs = (status?.favorites || []).map((loc) => ({ loc, kind: 'favorite' }))
+        const recents = (status?.recentLocations || [])
+          .filter((loc) => !favoriteKeys.has(loc.key))
+          .map((loc) => ({ loc, kind: 'recent' }))
+        return [...favs, ...recents]
+      }, [status?.favorites, status?.recentLocations, favoriteKeys])
+
       const filteredLocations = React.useMemo(() => {
         const q = search.trim().toLowerCase()
         if (!q) return locations.slice(0, 80)
@@ -302,6 +411,8 @@ window.__ModuleLoader__.load({
       const isEnabled = Boolean(status?.enabled)
       const bridgeOk = Boolean(status?.bridge?.available)
       const activeKey = status?.location?.key || 'best_available'
+      const stats = status?.bridge?.stats || null
+      const balance = status?.balance || null
 
       const badgeColor = !isEnabled
         ? '#64748b'
@@ -409,12 +520,23 @@ window.__ModuleLoader__.load({
             h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
               status?.authenticated
                 ? (isEnabled
-                    ? h('button', {
-                        type: 'button',
-                        style: buttonStyle('danger', Boolean(busy)),
-                        disabled: Boolean(busy),
-                        onClick: handleDisconnect,
-                      }, busy === 'disconnect' ? 'Disconnecting…' : 'Turn Off')
+                    ? [
+                        h('button', {
+                          key: 'rotate',
+                          type: 'button',
+                          style: buttonStyle('default', Boolean(busy)),
+                          disabled: Boolean(busy),
+                          onClick: () => handleConnect(status?.location || BEST_AVAILABLE, true),
+                          title: 'Get a new exit IP in the current location',
+                        }, busy === 'rotate' ? 'Rotating…' : 'Rotate IP'),
+                        h('button', {
+                          key: 'off',
+                          type: 'button',
+                          style: buttonStyle('danger', Boolean(busy)),
+                          disabled: Boolean(busy),
+                          onClick: handleDisconnect,
+                        }, busy === 'disconnect' ? 'Disconnecting…' : 'Turn Off'),
+                      ]
                     : h('button', {
                         type: 'button',
                         style: buttonStyle('primary', Boolean(busy)),
@@ -431,10 +553,74 @@ window.__ModuleLoader__.load({
             ),
           ),
 
-          exitIp
+          // Live Counters Strip
+          stats
             ? h('div', {
                 style: {
                   marginTop: '12px',
+                  paddingTop: '12px',
+                  borderTop: '1px solid var(--border-color, rgba(127,127,127,0.2))',
+                },
+              },
+                h('div', {
+                  style: {
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))',
+                    gap: '8px',
+                  },
+                },
+                  statTile(
+                    'Traffic (Proxied)',
+                    `↓ ${formatBytes(stats.bytesDown)} · ↑ ${formatBytes(stats.bytesUp)}`,
+                    `Today: ${formatBytes((stats.todayBytesDown || 0) + (stats.todayBytesUp || 0))}`,
+                  ),
+                  statTile(
+                    'Connections',
+                    `${stats.activeConnections} active · ${stats.requestsProxied} req`,
+                    stats.errors502 > 0 ? `502 errors: ${stats.errors502}` : `Direct: ${stats.requestsDirect}`,
+                    stats.errors502 > 0 ? '#ef4444' : null,
+                  ),
+                  statTile(
+                    'Uptime',
+                    formatDuration(stats.connectedSince, nowMs),
+                    isEnabled ? 'Fail-closed' : 'Idle',
+                  ),
+                  balance
+                    ? statTile(
+                        `URnetwork Quota (${balance.pro ? 'Pro' : 'Free'})`,
+                        formatBytes(balance.balanceBytes),
+                        'Remaining',
+                      )
+                    : null,
+                ),
+                h('div', {
+                  style: {
+                    display: 'flex',
+                    justifyContent: 'flex-end',
+                    marginTop: '6px',
+                  },
+                },
+                  h('button', {
+                    type: 'button',
+                    onClick: handleResetStats,
+                    style: {
+                      background: 'none',
+                      border: 'none',
+                      color: 'inherit',
+                      opacity: 0.65,
+                      fontSize: '11px',
+                      cursor: 'pointer',
+                      padding: '2px 4px',
+                    },
+                  }, 'Reset counters'),
+                ),
+              )
+            : null,
+
+          exitIp
+            ? h('div', {
+                style: {
+                  marginTop: '10px',
                   paddingTop: '10px',
                   borderTop: '1px solid var(--border-color, rgba(127,127,127,0.2))',
                   fontSize: '13px',
@@ -508,7 +694,7 @@ window.__ModuleLoader__.load({
                     type: 'button',
                     style: buttonStyle('default', Boolean(busy)),
                     disabled: Boolean(busy),
-                    onClick: () => loadLocations(true),
+                    onClick: () => { loadLocations(true); loadStatus(true) },
                   }, 'Refresh'),
                   h('button', {
                     type: 'button',
@@ -518,6 +704,46 @@ window.__ModuleLoader__.load({
                   }, busy === 'logout' ? 'Signing out…' : 'Sign Out'),
                 ),
               ),
+
+              // Quick Favorites & Recent Chips
+              quickChips.length > 0
+                ? h('div', {
+                    style: {
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: '6px',
+                      marginBottom: '10px',
+                    },
+                  },
+                    ...quickChips.map(({ loc, kind }) => {
+                      const active = isEnabled && activeKey === loc.key
+                      return h('button', {
+                        key: `${kind}:${loc.key}`,
+                        type: 'button',
+                        disabled: Boolean(busy),
+                        onClick: () => handleConnect(loc, active),
+                        style: {
+                          padding: '4px 10px',
+                          borderRadius: '999px',
+                          fontSize: '12px',
+                          fontWeight: 500,
+                          cursor: busy ? 'not-allowed' : 'pointer',
+                          border: active
+                            ? '1px solid #2563eb'
+                            : '1px solid var(--border-color, rgba(127,127,127,0.28))',
+                          background: active ? 'rgba(37,99,235,0.16)' : 'transparent',
+                          color: 'inherit',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '5px',
+                        },
+                      },
+                        h('span', { style: { opacity: kind === 'favorite' ? 1 : 0.65 } }, kind === 'favorite' ? '★' : '↺'),
+                        h('span', null, loc.name),
+                      )
+                    }),
+                  )
+                : null,
 
               h('input', {
                 type: 'search',
@@ -565,11 +791,18 @@ window.__ModuleLoader__.load({
 
                 ...filteredLocations.map((loc) => {
                   const selected = activeKey === loc.key
-                  return h('button', {
+                  const isFav = favoriteKeys.has(loc.key)
+                  return h('div', {
                     key: loc.key,
-                    type: 'button',
-                    disabled: Boolean(busy),
-                    onClick: () => handleConnect(loc, isEnabled && selected),
+                    role: 'button',
+                    tabIndex: 0,
+                    onClick: () => { if (!busy) handleConnect(loc, isEnabled && selected) },
+                    onKeyDown: (e) => {
+                      if (!busy && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault()
+                        handleConnect(loc, isEnabled && selected)
+                      }
+                    },
                     style: {
                       display: 'flex',
                       alignItems: 'center',
@@ -582,14 +815,29 @@ window.__ModuleLoader__.load({
                       background: selected ? 'rgba(37,99,235,0.12)' : 'transparent',
                       color: 'inherit',
                       cursor: busy ? 'not-allowed' : 'pointer',
-                      textAlign: 'left',
                       fontSize: '13px',
                     },
                   },
-                    h('span', null,
+                    h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
+                      h('button', {
+                        type: 'button',
+                        onClick: (e) => handleToggleFavorite(e, loc),
+                        title: isFav ? 'Remove from favorites' : 'Add to favorites',
+                        'aria-label': isFav ? 'Remove from favorites' : 'Add to favorites',
+                        style: {
+                          background: 'none',
+                          border: 'none',
+                          padding: '0 2px',
+                          cursor: 'pointer',
+                          color: isFav ? '#eab308' : 'inherit',
+                          opacity: isFav ? 1 : 0.45,
+                          fontSize: '14px',
+                          lineHeight: 1,
+                        },
+                      }, isFav ? '★' : '☆'),
                       h('span', { style: { fontWeight: 500 } }, loc.name),
                       loc.countryCode
-                        ? h('span', { style: { marginLeft: '6px', fontSize: '11px', opacity: 0.65 } }, loc.countryCode)
+                        ? h('span', { style: { fontSize: '11px', opacity: 0.65 } }, loc.countryCode)
                         : null,
                     ),
                     h('span', { style: { fontSize: '12px', opacity: 0.7 } },

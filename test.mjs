@@ -4,12 +4,34 @@ import test from 'node:test'
 import {
   buildLocationConfig,
   fetchProviderLocations,
+  fetchSubscriptionBalance,
   loginWithAuthCode,
   normalizeLocations,
   provisionHostedProxy,
   removeHostedClient,
 } from './urnetwork-api.js'
-import { isClientExpired } from './index.js'
+import { isClientExpired, pushRecentLocation, toggleFavoriteLocation } from './index.js'
+
+test('pushRecentLocation deduplicates and caps list length', () => {
+  const tr = { key: 'location:tr', kind: 'location', id: 'tr', name: 'Türkiye', countryCode: 'TR' }
+  const fr = { key: 'location:fr', kind: 'location', id: 'fr', name: 'France', countryCode: 'FR' }
+  const de = { key: 'location:de', kind: 'location', id: 'de', name: 'Germany', countryCode: 'DE' }
+  let list = pushRecentLocation([], tr, 2)
+  list = pushRecentLocation(list, fr, 2)
+  list = pushRecentLocation(list, de, 2)
+  assert.deepEqual(list.map((x) => x.key), ['location:de', 'location:fr'])
+  list = pushRecentLocation(list, fr, 2)
+  assert.deepEqual(list.map((x) => x.key), ['location:fr', 'location:de'])
+})
+
+test('toggleFavoriteLocation adds and removes locations cleanly', () => {
+  const tr = { key: 'location:tr', kind: 'location', id: 'tr', name: 'Türkiye', countryCode: 'TR' }
+  let favs = toggleFavoriteLocation([], tr)
+  assert.equal(favs.length, 1)
+  assert.equal(favs[0].key, 'location:tr')
+  favs = toggleFavoriteLocation(favs, tr)
+  assert.equal(favs.length, 0)
+})
 
 test('normalizeLocations sorts countries before groups and cities by provider count', () => {
   const items = normalizeLocations({
@@ -48,7 +70,7 @@ test('isClientExpired checks expirationTime with skew', () => {
   assert.equal(isClientExpired({ host: 'a.b', port: 443, expirationTime: new Date(Date.now() + 30_000).toISOString() }), true)
 })
 
-test('URnetwork API client calls login, locations, provision (SNI host), and remove', async () => {
+test('URnetwork API client calls login, locations, balance, provision (SNI host), and remove', async () => {
   const seen = []
   const server = http.createServer((req, res) => {
     const chunks = []
@@ -62,6 +84,11 @@ test('URnetwork API client calls login, locations, provision (SNI host), and rem
       } else if (req.url === '/network/provider-locations') {
         res.end(JSON.stringify({
           locations: [{ location_id: 'de-1', name: 'Germany', location_type: 'country', country_code: 'DE', provider_count: 120 }],
+        }))
+      } else if (req.url === '/subscription/balance') {
+        res.end(JSON.stringify({
+          balance_byte_count: 32212254720,
+          current_subscription: { plan: 'free' },
         }))
       } else if (req.url === '/network/auth-client') {
         res.end(JSON.stringify({
@@ -95,6 +122,10 @@ test('URnetwork API client calls login, locations, provision (SNI host), and rem
     assert.equal(locs.length, 1)
     assert.equal(locs[0].id, 'de-1')
 
+    const bal = await fetchSubscriptionBalance(login.jwt, { apiBase })
+    assert.equal(bal.balanceBytes, 32212254720)
+    assert.equal(bal.pro, false)
+
     const client = await provisionHostedProxy(login.jwt, locs[0], { apiBase })
     assert.equal(client.clientId, 'cid-1')
     assert.equal(client.scheme, 'https')
@@ -103,7 +134,7 @@ test('URnetwork API client calls login, locations, provision (SNI host), and rem
 
     const removed = await removeHostedClient(login.jwt, 'cid-1', { apiBase })
     assert.equal(removed, true)
-    assert.equal(seen.length, 4)
+    assert.equal(seen.length, 5)
   } finally {
     await new Promise((resolve) => server.close(resolve))
   }

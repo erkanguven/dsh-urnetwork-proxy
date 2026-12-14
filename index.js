@@ -6,6 +6,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
   fetchProviderLocations,
+  fetchSubscriptionBalance,
   loginWithAuthCode,
   provisionHostedProxy,
   removeHostedClient,
@@ -20,6 +21,9 @@ const AUTH_FILE = join(DATA_DIR, 'auth.json')
 const STATE_FILE = join(DATA_DIR, 'state.json')
 const MAX_BODY_BYTES = 64 * 1024
 const LOCATIONS_CACHE_MS = 5 * 60 * 1000
+const BALANCE_CACHE_MS = 2 * 60 * 1000
+const MAX_RECENT_LOCATIONS = 4
+const MAX_FAVORITE_LOCATIONS = 12
 
 const BEST_AVAILABLE_LOCATION = {
   key: 'best_available',
@@ -29,6 +33,37 @@ const BEST_AVAILABLE_LOCATION = {
   countryCode: '',
   type: 'auto',
   providerCount: 0,
+}
+
+export function sanitizeLocation(loc) {
+  if (!loc || typeof loc !== 'object') return BEST_AVAILABLE_LOCATION
+  const key = String(loc.key || 'best_available').trim()
+  if (!key || key === 'best_available') return BEST_AVAILABLE_LOCATION
+  return {
+    key,
+    kind: String(loc.kind || 'location'),
+    id: String(loc.id || ''),
+    name: String(loc.name || key),
+    countryCode: String(loc.countryCode || '').toUpperCase(),
+    type: String(loc.type || 'location'),
+    providerCount: Number(loc.providerCount) || 0,
+  }
+}
+
+export function pushRecentLocation(list, loc, max = MAX_RECENT_LOCATIONS) {
+  const clean = sanitizeLocation(loc)
+  if (clean.key === 'best_available') return Array.isArray(list) ? list.slice(0, max) : []
+  const prev = Array.isArray(list) ? list : []
+  return [clean, ...prev.filter((item) => item && item.key !== clean.key)].slice(0, max)
+}
+
+export function toggleFavoriteLocation(list, loc, max = MAX_FAVORITE_LOCATIONS) {
+  const clean = sanitizeLocation(loc)
+  if (clean.key === 'best_available') return Array.isArray(list) ? list.slice(0, max) : []
+  const prev = Array.isArray(list) ? list : []
+  const exists = prev.some((item) => item && item.key === clean.key)
+  if (exists) return prev.filter((item) => item && item.key !== clean.key)
+  return [...prev, clean].slice(0, max)
 }
 
 async function writeJsonAtomic(filePath, data) {
@@ -261,19 +296,17 @@ function readJsonBody(req) {
   })
 }
 
-function isLoopbackAddr(addr) {
-  if (!addr) return false
-  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1'
-}
-
 export function apply(ctx) {
   let auth = { token: '', tokenType: '', networkName: '' }
   let state = {
     enabled: false,
     location: BEST_AVAILABLE_LOCATION,
     activeClient: null,
+    favorites: [],
+    recentLocations: [],
   }
   let locationsCache = { fetchedAt: 0, items: [] }
+  let balanceCache = { fetchedAt: 0, value: null }
   let busy = Promise.resolve()
 
   const withLock = (fn) => {
@@ -288,12 +321,16 @@ export function apply(ctx) {
     if (loaded) {
       state = {
         enabled: Boolean(loaded.enabled),
-        location: loaded.location && typeof loaded.location === 'object'
-          ? loaded.location
-          : BEST_AVAILABLE_LOCATION,
+        location: sanitizeLocation(loaded.location),
         activeClient: loaded.activeClient && typeof loaded.activeClient === 'object'
           ? loaded.activeClient
           : null,
+        favorites: Array.isArray(loaded.favorites)
+          ? loaded.favorites.map(sanitizeLocation).filter((l) => l.key !== 'best_available')
+          : [],
+        recentLocations: Array.isArray(loaded.recentLocations)
+          ? loaded.recentLocations.map(sanitizeLocation).filter((l) => l.key !== 'best_available').slice(0, MAX_RECENT_LOCATIONS)
+          : [],
       }
     }
     await pushStateToBridge()
@@ -324,7 +361,17 @@ export function apply(ctx) {
     })
   }
 
-  function publicStatus(bridgeInfo) {
+  async function getBalance(forceRefresh = false) {
+    if (!auth.token) return null
+    if (!forceRefresh && balanceCache.fetchedAt && Date.now() - balanceCache.fetchedAt < BALANCE_CACHE_MS) {
+      return balanceCache.value
+    }
+    const reading = await fetchSubscriptionBalance(auth.token)
+    balanceCache = { fetchedAt: Date.now(), value: reading }
+    return reading
+  }
+
+  function publicStatus(bridgeInfo, balance = balanceCache.value) {
     return {
       ok: true,
       authenticated: Boolean(auth.token),
@@ -332,6 +379,9 @@ export function apply(ctx) {
       networkName: auth.networkName || '',
       enabled: Boolean(state.enabled),
       location: state.location || BEST_AVAILABLE_LOCATION,
+      favorites: state.favorites || [],
+      recentLocations: state.recentLocations || [],
+      balance: balance || null,
       activeClient: state.activeClient
         ? {
             hasClient: true,
@@ -347,6 +397,7 @@ export function apply(ctx) {
         available: Boolean(bridgeInfo?.available),
         enabled: Boolean(bridgeInfo?.enabled),
         hasUpstream: Boolean(bridgeInfo?.hasUpstream),
+        stats: bridgeInfo?.stats || null,
         error: bridgeInfo?.available ? null : (bridgeInfo?.error || null),
       },
     }
@@ -381,7 +432,6 @@ export function apply(ctx) {
 
   function admit(req, res) {
     if (admittedRequests.has(req)) return true
-    if (isLoopbackAddr(req.socket?.remoteAddress)) return true
     sendJson(res, 403, { ok: false, error: 'forbidden' })
     return false
   }
@@ -395,8 +445,13 @@ export function apply(ctx) {
       }
       if (!admit(req, res)) return
       await initPromise
-      const bridgeInfo = await bridgeControlRequest('/status', { method: 'GET' })
-      sendJson(res, 200, publicStatus(bridgeInfo))
+      const url = new URL(req.url, 'http://127.0.0.1')
+      const refreshBalance = url.searchParams.get('refresh') === '1'
+      const [bridgeInfo, balance] = await Promise.all([
+        bridgeControlRequest('/status', { method: 'GET' }),
+        getBalance(refreshBalance),
+      ])
+      sendJson(res, 200, publicStatus(bridgeInfo, balance))
     },
   })
 
@@ -441,8 +496,11 @@ export function apply(ctx) {
           auth = { token, tokenType, networkName }
           await saveAuth()
 
-          const bridgeInfo = await bridgeControlRequest('/status', { method: 'GET' })
-          return { ...publicStatus(bridgeInfo), locationsCount: locations.length }
+          const [bridgeInfo, balance] = await Promise.all([
+            bridgeControlRequest('/status', { method: 'GET' }),
+            getBalance(true),
+          ])
+          return { ...publicStatus(bridgeInfo, balance), locationsCount: locations.length }
         })
         sendJson(res, 200, result)
       } catch (err) {
@@ -479,6 +537,45 @@ export function apply(ctx) {
 
   registerRoute({
     kind: 'exact',
+    path: '/api/dsh-urnetwork-proxy/favorites',
+    handler: async (req, res) => {
+      if (req.method !== 'POST') {
+        return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+      }
+      if (!admit(req, res)) return
+      await initPromise
+      try {
+        const body = await readJsonBody(req)
+        const result = await withLock(async () => {
+          state.favorites = toggleFavoriteLocation(state.favorites, body.location)
+          await saveState()
+          const bridgeInfo = await bridgeControlRequest('/status', { method: 'GET' })
+          return publicStatus(bridgeInfo)
+        })
+        sendJson(res, 200, result)
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: String(err?.message || err) })
+      }
+    },
+  })
+
+  registerRoute({
+    kind: 'exact',
+    path: '/api/dsh-urnetwork-proxy/stats/reset',
+    handler: async (req, res) => {
+      if (req.method !== 'POST') {
+        return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+      }
+      if (!admit(req, res)) return
+      await initPromise
+      const resetRes = await bridgeControlRequest('/stats/reset', { method: 'POST', body: {} })
+      const bridgeInfo = await bridgeControlRequest('/status', { method: 'GET' })
+      sendJson(res, 200, { ...publicStatus(bridgeInfo), resetOk: Boolean(resetRes?.ok) })
+    },
+  })
+
+  registerRoute({
+    kind: 'exact',
     path: '/api/dsh-urnetwork-proxy/connect',
     handler: async (req, res) => {
       if (req.method !== 'POST') {
@@ -493,15 +590,7 @@ export function apply(ctx) {
         const body = await readJsonBody(req)
         const result = await withLock(async () => {
           const targetLocation = body.location && typeof body.location === 'object'
-            ? {
-                key: String(body.location.key || 'best_available'),
-                kind: String(body.location.kind || 'best_available'),
-                id: String(body.location.id || ''),
-                name: String(body.location.name || 'Best Available'),
-                countryCode: String(body.location.countryCode || ''),
-                type: String(body.location.type || 'auto'),
-                providerCount: Number(body.location.providerCount) || 0,
-              }
+            ? sanitizeLocation(body.location)
             : (state.location || BEST_AVAILABLE_LOCATION)
 
           const forceNew = Boolean(body.forceNew)
@@ -513,6 +602,7 @@ export function apply(ctx) {
 
           if (canReuse) {
             state.enabled = true
+            state.recentLocations = pushRecentLocation(state.recentLocations, targetLocation)
             await saveState()
             const bridgeInfo = await pushStateToBridge()
             return publicStatus(bridgeInfo)
@@ -537,18 +627,23 @@ export function apply(ctx) {
           }
 
           state = {
+            ...state,
             enabled: true,
             location: targetLocation,
             activeClient: nextClient,
+            recentLocations: pushRecentLocation(state.recentLocations, targetLocation),
           }
           await saveState()
-          const bridgeInfo = await pushStateToBridge()
+          const [bridgeInfo, balance] = await Promise.all([
+            pushStateToBridge(),
+            getBalance(true),
+          ])
 
           if (!releasedPrevious && previousClient?.clientId && previousClient.clientId !== nextClient.clientId) {
             void removeHostedClient(auth.token, previousClient.clientId)
           }
 
-          return publicStatus(bridgeInfo)
+          return publicStatus(bridgeInfo, balance)
         })
         sendJson(res, 200, result)
       } catch (err) {
@@ -594,16 +689,23 @@ export function apply(ctx) {
         const result = await withLock(async () => {
           const oldToken = auth.token
           const oldClientId = state.activeClient?.clientId
-          state = { enabled: false, location: BEST_AVAILABLE_LOCATION, activeClient: null }
+          state = {
+            enabled: false,
+            location: BEST_AVAILABLE_LOCATION,
+            activeClient: null,
+            favorites: [],
+            recentLocations: [],
+          }
           auth = { token: '', tokenType: '', networkName: '' }
           locationsCache = { fetchedAt: 0, items: [] }
+          balanceCache = { fetchedAt: 0, value: null }
           const bridgeInfo = await pushStateToBridge()
           await rm(AUTH_FILE, { force: true })
           await rm(STATE_FILE, { force: true })
           if (oldToken && oldClientId) {
             void removeHostedClient(oldToken, oldClientId)
           }
-          return publicStatus(bridgeInfo)
+          return publicStatus(bridgeInfo, null)
         })
         sendJson(res, 200, result)
       } catch (err) {
