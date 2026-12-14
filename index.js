@@ -357,6 +357,14 @@ export function apply(ctx) {
   })
 
   const admittedRequests = new WeakSet()
+  const disposers = []
+
+  ctx.on('dispose', () => {
+    while (disposers.length) {
+      const dispose = disposers.pop()
+      try { if (typeof dispose === 'function') dispose() } catch {}
+    }
+  })
 
   function registerRoute(route) {
     const wrapped = {
@@ -366,7 +374,9 @@ export function apply(ctx) {
         return route.handler(req, res, peer)
       },
     }
-    return ctx.webServer.registerRoute(wrapped)
+    const dispose = ctx.webServer.register(wrapped)
+    if (typeof dispose === 'function') disposers.push(dispose)
+    return dispose
   }
 
   function admit(req, res) {
