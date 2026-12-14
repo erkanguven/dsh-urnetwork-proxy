@@ -579,8 +579,10 @@ window.__ModuleLoader__.load({
                     ),
                     statTile(
                       'Connections',
-                      `${stats.activeConnections} active · ${stats.requestsProxied} req`,
-                      stats.errors502 > 0 ? `502 errors: ${stats.errors502}` : `Direct: ${stats.requestsDirect}`,
+                      isEnabled
+                        ? `${stats.activeProxied ?? stats.activeConnections} active · ${stats.requestsProxied} req`
+                        : `${stats.activeProxied ?? 0} proxied · ${stats.activeDirect ?? stats.activeConnections} direct`,
+                      stats.errors502 > 0 ? `502 errors: ${stats.errors502}` : `Proxied: ${stats.requestsProxied} · Direct: ${stats.requestsDirect}`,
                       stats.errors502 > 0 ? '#ef4444' : null,
                     ),
                     statTile(
