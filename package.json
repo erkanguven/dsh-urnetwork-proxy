@@ -1,0 +1,47 @@
+{
+  "name": "dsh-urnetwork-proxy",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "URnetwork proxy controller plugin for DeepSeek Harness (DSH 0.3.0+) with live country switching and fail-closed local bridge integration",
+  "author": "erkanguven",
+  "license": "MIT",
+  "homepage": "https://github.com/erkanguven/dsh-urnetwork-proxy#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/erkanguven/dsh-urnetwork-proxy.git"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.1"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "urnetwork-api.js",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-layout"
+      ]
+    }
+  }
+}

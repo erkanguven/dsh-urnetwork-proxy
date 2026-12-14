@@ -1,0 +1,110 @@
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import test from 'node:test'
+import {
+  buildLocationConfig,
+  fetchProviderLocations,
+  loginWithAuthCode,
+  normalizeLocations,
+  provisionHostedProxy,
+  removeHostedClient,
+} from './urnetwork-api.js'
+import { isClientExpired } from './index.js'
+
+test('normalizeLocations sorts countries before groups and cities by provider count', () => {
+  const items = normalizeLocations({
+    groups: [
+      { location_group_id: 'g1', name: 'Europe', provider_count: 500, promoted: true },
+    ],
+    locations: [
+      { location_id: 'c1', name: 'Berlin', location_type: 'city', country_code: 'de', provider_count: 200 },
+      { location_id: 'co1', name: 'Germany', location_type: 'country', country_code: 'de', provider_count: 300 },
+      { location_id: 'co2', name: 'United States', location_type: 'country', country_code: 'us', provider_count: 900 },
+    ],
+  })
+  assert.equal(items.length, 4)
+  assert.equal(items[0].name, 'United States')
+  assert.equal(items[0].countryCode, 'US')
+  assert.equal(items[1].name, 'Germany')
+  assert.equal(items[2].name, 'Europe')
+  assert.equal(items[3].name, 'Berlin')
+})
+
+test('buildLocationConfig handles best_available, location, and group', () => {
+  assert.deepEqual(buildLocationConfig(null).connect_location_id, { best_available: true })
+  assert.deepEqual(
+    buildLocationConfig({ kind: 'location', id: 'loc-1' }).connect_location_id,
+    { location_id: 'loc-1' },
+  )
+  assert.deepEqual(
+    buildLocationConfig({ kind: 'group', id: 'grp-1' }).connect_location_id,
+    { location_group_id: 'grp-1' },
+  )
+})
+
+test('isClientExpired checks expirationTime with skew', () => {
+  assert.equal(isClientExpired(null), true)
+  assert.equal(isClientExpired({ host: 'a.b', port: 443, expirationTime: new Date(Date.now() + 600_000).toISOString() }), false)
+  assert.equal(isClientExpired({ host: 'a.b', port: 443, expirationTime: new Date(Date.now() + 30_000).toISOString() }), true)
+})
+
+test('URnetwork API client calls login, locations, provision (SNI host), and remove', async () => {
+  const seen = []
+  const server = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null
+      seen.push({ method: req.method, url: req.url, auth: req.headers.authorization, body })
+      res.setHeader('Content-Type', 'application/json')
+      if (req.url === '/auth/code-login') {
+        res.end(JSON.stringify({ by_jwt: 'jwt-test', network_name: 'erkan' }))
+      } else if (req.url === '/network/provider-locations') {
+        res.end(JSON.stringify({
+          locations: [{ location_id: 'de-1', name: 'Germany', location_type: 'country', country_code: 'DE', provider_count: 120 }],
+        }))
+      } else if (req.url === '/network/auth-client') {
+        res.end(JSON.stringify({
+          client_id: 'cid-1',
+          proxy_config_result: {
+            auth_token: 'tok123',
+            proxy_host: 'proxy.ur.io',
+            https_proxy_port: 443,
+            expiration_time: new Date(Date.now() + 3_600_000).toISOString(),
+          },
+        }))
+      } else if (req.url === '/network/remove-client') {
+        res.end(JSON.stringify({}))
+      } else {
+        res.statusCode = 404
+        res.end(JSON.stringify({ error: 'not found' }))
+      }
+    })
+  })
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  const apiBase = `http://127.0.0.1:${port}`
+
+  try {
+    const login = await loginWithAuthCode('CODE123', { apiBase })
+    assert.equal(login.jwt, 'jwt-test')
+    assert.equal(login.networkName, 'erkan')
+
+    const locs = await fetchProviderLocations(login.jwt, { apiBase })
+    assert.equal(locs.length, 1)
+    assert.equal(locs[0].id, 'de-1')
+
+    const client = await provisionHostedProxy(login.jwt, locs[0], { apiBase })
+    assert.equal(client.clientId, 'cid-1')
+    assert.equal(client.scheme, 'https')
+    assert.equal(client.host, 'tok123.proxy.ur.io')
+    assert.equal(client.port, 443)
+
+    const removed = await removeHostedClient(login.jwt, 'cid-1', { apiBase })
+    assert.equal(removed, true)
+    assert.equal(seen.length, 4)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
