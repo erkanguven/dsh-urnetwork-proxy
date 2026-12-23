@@ -280,7 +280,7 @@ test('provisionHostedProxy distinguishes 5/min rateLimit from active-proxy clien
   }
 })
 
-test('runSmartCleanScreen covers Stage 1, Stage 2, Stage 3 sticky fallback, rate-limit stop, and measurement-path guards', async () => {
+test('runSmartCleanScreen checks current exit first (0 quota) and rotates only when needed', async () => {
   const mkRep = (ip, score, isResidential) => ({
     ip,
     country: 'DE',
@@ -292,7 +292,7 @@ test('runSmartCleanScreen covers Stage 1, Stage 2, Stage 3 sticky fallback, rate
     latencyMs: 30,
   })
 
-  // Stage 1: current exit already clean -> 0 provisions
+  // Clean current exit -> 0 provisions
   let provisions = 0
   const s1 = await runSmartCleanScreen({
     canProbeCurrent: true,
@@ -305,24 +305,9 @@ test('runSmartCleanScreen covers Stage 1, Stage 2, Stage 3 sticky fallback, rate
   assert.equal(provisions, 0)
   assert.deepEqual(s1.attempts.map((a) => a.action), ['check_current'])
 
-  // Stage 2: dirty current -> re-probe on existing proxy returns clean -> 0 provisions
-  let calls = 0
-  const s2 = await runSmartCleanScreen({
-    canProbeCurrent: true,
-    probeReputation: async () => {
-      calls += 1
-      return calls === 1 ? mkRep('2.58.84.163', 50, false) : mkRep('84.19.22.10', 8, true)
-    },
-    provisionFreshExit: async () => { provisions += 1; return { available: true } },
-    hasActiveClient: () => true,
-  })
-  assert.equal(s2.passed, true)
-  assert.equal(s2.provisionsUsed, 0)
-  assert.deepEqual(s2.attempts.map((a) => a.action), ['check_current', 'reprobe_existing'])
-
-  // Stage 3: sticky IP exits Stage 2 early (1 re-probe), provisions 1 new proxy, stops gracefully on rate limit
+  // Dirty current exit -> rotates to new proxy and stops gracefully on rate limit
   let pCount = 0
-  const s3 = await runSmartCleanScreen({
+  const s2 = await runSmartCleanScreen({
     canProbeCurrent: true,
     attemptsLimit: 3,
     probeReputation: async () => mkRep('2.58.84.163', 50, false),
@@ -338,54 +323,8 @@ test('runSmartCleanScreen covers Stage 1, Stage 2, Stage 3 sticky fallback, rate
     },
     hasActiveClient: () => true,
   })
-  assert.equal(s3.passed, false)
-  assert.equal(s3.rateLimited, true)
-  assert.equal(s3.provisionsUsed, 1)
-  assert.deepEqual(s3.attempts.map((a) => a.action), ['check_current', 'reprobe_existing', 'new_proxy'])
-
-  // Measurement guard Variant A: unscored fallback (tier=unknown) + direct IPPure down -> 0 provisions
-  let maProv = 0
-  const ma = await runSmartCleanScreen({
-    canProbeCurrent: true,
-    probeReputation: async () => ({ ip: '198.51.100.5', purity: classifyIpPurity({}) }),
-    probeOracleDirect: async () => ({ ippureOk: false, egressOk: null, error: 'IPPure 503' }),
-    provisionFreshExit: async () => { maProv += 1; return { available: true } },
-    hasActiveClient: () => true,
-  })
-  assert.equal(ma.passed, false)
-  assert.equal(ma.measurementDown, true)
-  assert.equal(ma.provisionsUsed, 0)
-  assert.equal(maProv, 0)
-
-  // Measurement guard Variant B1: bridge transport error + direct IPPure & Cloudflare down -> 0 provisions
-  let mbProv = 0
-  const mb1 = await runSmartCleanScreen({
-    canProbeCurrent: true,
-    probeReputation: async () => { throw new Error('timed out') },
-    probeOracleDirect: async () => ({ ippureOk: false, egressOk: false, error: 'offline' }),
-    provisionFreshExit: async () => { mbProv += 1; return { available: true } },
-    hasActiveClient: () => true,
-  })
-  assert.equal(mb1.passed, false)
-  assert.equal(mb1.measurementDown, true)
-  assert.equal(mb1.provisionsUsed, 0)
-  assert.equal(mbProv, 0)
-
-  // Measurement guard Variant B2: dead proxy + healthy direct oracle -> rotates cleanly to new proxy
-  let b2Calls = 0
-  const mb2 = await runSmartCleanScreen({
-    canProbeCurrent: true,
-    probeReputation: async () => {
-      b2Calls += 1
-      if (b2Calls === 1) throw new Error('Proxy bridge returned HTTP 502')
-      return mkRep('84.19.22.99', 6, true)
-    },
-    probeOracleDirect: async () => ({ ippureOk: true, egressOk: true, error: '' }),
-    provisionFreshExit: async () => ({ available: true }),
-    hasActiveClient: () => true,
-  })
-  assert.equal(mb2.passed, true)
-  assert.equal(mb2.measurementDown, false)
-  assert.equal(mb2.provisionsUsed, 1)
-  assert.deepEqual(mb2.attempts.map((a) => a.action), ['check_current', 'new_proxy'])
+  assert.equal(s2.passed, false)
+  assert.equal(s2.rateLimited, true)
+  assert.equal(s2.provisionsUsed, 1)
+  assert.deepEqual(s2.attempts.map((a) => a.action), ['check_current', 'new_proxy'])
 })

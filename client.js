@@ -447,15 +447,9 @@ window.__ModuleLoader__.load({
             : 'Risk N/A'
           const labelTxt = res?.exitIp?.purity?.label || 'Unknown'
           if (res?.passed && provUsed === 0) {
-            setNotice(
-              tried === 1
-                ? `Current exit is already clean residential (${scoreTxt} · ${labelTxt} · 0 quota used)`
-                : `Clean residential IP found on existing proxy after ${tried} checks (${scoreTxt} · ${labelTxt} · 0 quota used)`,
-            )
+            setNotice(`Current exit is already clean residential (${scoreTxt} · ${labelTxt} · 0 quota used)`)
           } else if (res?.passed) {
             setNotice(`Clean residential IP found on check ${tried} (${provTxt} · ${scoreTxt} · ${labelTxt})`)
-          } else if (res?.measurementDown) {
-            setError(res.measurementError || `Measurement service unavailable (${provTxt}); stopped rotating to preserve active proxy & quota.`)
           } else if (res?.rateLimited) {
             setNotice(`Checked ${tried} exit(s) (${provTxt}) before hitting URnetwork create rate limit (Free: 5/min — wait ~60s); kept active exit: ${scoreTxt} · ${labelTxt}`)
           } else {
@@ -621,7 +615,7 @@ window.__ModuleLoader__.load({
                         style: buttonStyle('primary', Boolean(busy)),
                         disabled: Boolean(busy),
                         onClick: handleCleanRotate,
-                        title: `Checks current exit first, re-probes existing proxy, then rotates only if needed (IPPure score <= ${status?.autoHealMaxScore ?? 20})`,
+                        title: `Checks current exit first, then rotates only if needed (IPPure score <= ${status?.autoHealMaxScore ?? 20})`,
                       }, busy === 'clean' ? 'Screening…' : 'Clean IP'),
                       h('button', {
                         key: 'rotate',
@@ -842,7 +836,7 @@ window.__ModuleLoader__.load({
                     ...(cleanLog || status.lastCleanRun).attempts.map((a) => {
                       const actTag = a.action === 'check_current'
                         ? 'Current'
-                        : (a.action === 'reprobe_existing' ? 'Re-probe' : (a.action === 'new_proxy' ? 'New proxy' : ''))
+                        : (a.action === 'new_proxy' ? 'New proxy' : '')
                       return h('div', {
                         key: `att-${a.attempt}-${a.ip || 'err'}`,
                         style: {

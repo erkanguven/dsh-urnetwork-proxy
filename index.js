@@ -1,5 +1,4 @@
 import http from 'node:http'
-import https from 'node:https'
 import net from 'node:net'
 import tls from 'node:tls'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
@@ -403,96 +402,17 @@ export async function probeExitReputationViaBridge(bridgeUrlStr, timeoutMs = 12_
   }
 }
 
-function directHttpsGet(host, path, { accept = 'application/json', timeoutMs = 6_000 } = {}) {
-  return new Promise((resolve, reject) => {
-    const req = https.request({
-      hostname: host,
-      port: 443,
-      path,
-      method: 'GET',
-      headers: {
-        Host: host,
-        Accept: accept,
-        'User-Agent': 'dsh-urnetwork-proxy/0.1.0',
-        Connection: 'close',
-      },
-      timeout: timeoutMs,
-    }, (res) => {
-      const chunks = []
-      let total = 0
-      res.on('data', (chunk) => {
-        total += chunk.length
-        if (total <= 256 * 1024) chunks.push(chunk)
-      })
-      res.on('end', () => {
-        const body = Buffer.concat(chunks).toString('utf8').trim()
-        const code = res.statusCode || 0
-        if (code < 200 || code >= 300) {
-          return reject(new Error(`${host} returned HTTP ${code}`))
-        }
-        resolve(body)
-      })
-    })
-    req.on('timeout', () => req.destroy(new Error(`${host} direct probe timed out after ${timeoutMs}ms`)))
-    req.on('error', reject)
-    req.end()
-  })
-}
-
 /**
- * Verifies the measurement oracle directly (bypassing the local proxy bridge)
- * before burning proxy-create quota on failed or unscored Clean IP probes.
- */
-export async function probeMeasurementOracleDirect(timeoutMs = 6_000, checkEgress = true) {
-  let ippureErr = ''
-  try {
-    const body = await directHttpsGet('my.ippure.com', '/v1/info', { accept: 'application/json', timeoutMs })
-    if (parseIpPureJson(body)) {
-      return { ippureOk: true, egressOk: true, error: '' }
-    }
-    ippureErr = 'IPPure returned invalid JSON'
-  } catch (err) {
-    ippureErr = String(err?.message || err)
-  }
-
-  if (!checkEgress) {
-    return { ippureOk: false, egressOk: null, error: ippureErr }
-  }
-
-  let egressErr = ''
-  try {
-    const trace = await directHttpsGet('www.cloudflare.com', '/cdn-cgi/trace', { accept: 'text/plain', timeoutMs })
-    if (parseCloudflareTrace(trace)) {
-      return { ippureOk: false, egressOk: true, error: ippureErr }
-    }
-    egressErr = 'Cloudflare trace returned invalid response'
-  } catch (err) {
-    egressErr = String(err?.message || err)
-  }
-
-  return {
-    ippureOk: false,
-    egressOk: false,
-    error: [ippureErr, egressErr].filter(Boolean).join('; '),
-  }
-}
-
-/**
- * Three-stage quota-saving Clean IP screener with measurement-path health gate:
- *   Stage 1 (check_current, 0 quota): probe existing live proxy first.
- *   Stage 2 (reprobe_existing, 0 quota): re-probe over up to 2 fresh TCP/CONNECT
- *     tunnels on the same proxy; exit early if exit stays sticky on the same IP.
- *   Stage 3 (new_proxy): provision fresh proxy exits only when needed and oracle is up.
+ * Clean IP screener: checks the existing live proxy first (0 create quota),
+ * and only provisions fresh hosted proxy exit(s) if the current exit fails.
  */
 export async function runSmartCleanScreen({
   maxScore = 20,
   attemptsLimit = 3,
   requireResidential = true,
   canProbeCurrent = false,
-  reuseProbes = 2,
   ensureCurrentEnabled = async () => null,
   probeReputation,
-  probeOracleDirect = probeMeasurementOracleDirect,
   provisionFreshExit,
   hasActiveClient = () => false,
 }) {
@@ -502,8 +422,6 @@ export async function runSmartCleanScreen({
   let passed = false
   let rateLimited = false
   let rateLimitError = ''
-  let measurementDown = false
-  let measurementError = ''
   let provisionsUsed = 0
 
   const probeOnce = async (actionName) => {
@@ -529,73 +447,17 @@ export async function runSmartCleanScreen({
       passed: okGate,
       error: probeErr || undefined,
     })
-    return { rep, okGate, probeErr }
-  }
-
-  const isMeasurementFailure = (rep, probeErr) => Boolean(probeErr) || Boolean(rep && rep?.purity?.tier === 'unknown')
-
-  const checkOracleDown = async (rep, probeErr) => {
-    if (rep && !probeErr && rep?.purity?.tier === 'unknown') {
-      const oracle = await probeOracleDirect(6_000, false)
-      if (!oracle?.ippureOk) {
-        return {
-          down: true,
-          reason: `Measurement oracle (IPPure) is unreachable (${oracle?.error || 'no score'}); kept active proxy without rotating.`,
-        }
-      }
-      return { down: false, reason: '' }
-    }
-    if (probeErr) {
-      const oracle = await probeOracleDirect(6_000, true)
-      if (!oracle?.ippureOk && !oracle?.egressOk) {
-        return {
-          down: true,
-          reason: `Measurement path is unreachable directly (IPPure & Cloudflare failed: ${oracle?.error || probeErr}); kept active proxy without rotating.`,
-        }
-      }
-      return { down: false, reason: '' }
-    }
-    return { down: false, reason: '' }
+    return { rep, okGate }
   }
 
   if (canProbeCurrent) {
     lastBridgeInfo = await ensureCurrentEnabled()
-    const { rep: rep0, okGate: ok0, probeErr: err0 } = await probeOnce('check_current')
+    const { rep: rep0, okGate: ok0 } = await probeOnce('check_current')
     if (rep0) lastRep = rep0
-    if (ok0) {
-      passed = true
-    } else {
-      const oracleCheck = await checkOracleDown(rep0, err0)
-      if (oracleCheck.down) {
-        measurementDown = true
-        measurementError = oracleCheck.reason
-      } else if (rep0 && !err0 && reuseProbes > 0) {
-        const firstIp = rep0.ip || null
-        for (let r = 0; r < reuseProbes; r += 1) {
-          const { rep: repR, okGate: okR, probeErr: errR } = await probeOnce('reprobe_existing')
-          if (repR) lastRep = repR
-          if (okR) {
-            passed = true
-            break
-          }
-          if (isMeasurementFailure(repR, errR)) {
-            const oCheck = await checkOracleDown(repR, errR)
-            if (oCheck.down) {
-              measurementDown = true
-              measurementError = oCheck.reason
-            }
-            break
-          }
-          if (firstIp && repR?.ip === firstIp) {
-            break
-          }
-        }
-      }
-    }
+    if (ok0) passed = true
   }
 
-  if (!passed && !measurementDown) {
-    let consecutiveMeasFailures = 0
+  if (!passed) {
     for (let i = 0; i < attemptsLimit; i += 1) {
       try {
         lastBridgeInfo = await provisionFreshExit()
@@ -613,27 +475,11 @@ export async function runSmartCleanScreen({
         throw err
       }
       provisionsUsed += 1
-      const { rep: repN, okGate: okN, probeErr: errN } = await probeOnce('new_proxy')
+      const { rep: repN, okGate: okN } = await probeOnce('new_proxy')
       if (repN) lastRep = repN
       if (okN) {
         passed = true
         break
-      }
-      if (isMeasurementFailure(repN, errN)) {
-        consecutiveMeasFailures += 1
-        const oCheck = await checkOracleDown(repN, errN)
-        if (oCheck.down) {
-          measurementDown = true
-          measurementError = oCheck.reason
-          break
-        }
-        if (consecutiveMeasFailures >= 2) {
-          measurementDown = true
-          measurementError = `Measurement probes failed on ${consecutiveMeasFailures} consecutive exits (${errN || 'unscored'}); stopped rotating to preserve quota.`
-          break
-        }
-      } else {
-        consecutiveMeasFailures = 0
       }
     }
   }
@@ -645,8 +491,6 @@ export async function runSmartCleanScreen({
     passed,
     rateLimited,
     rateLimitError,
-    measurementDown,
-    measurementError,
     provisionsUsed,
   }
 }
@@ -1239,9 +1083,6 @@ export function apply(ctx) {
       : defaultAttempts
     const requireResidential = options.requireResidential !== false
     const skipCurrent = Boolean(options.skipCurrent)
-    const reuseProbes = typeof options.reuseProbes === 'number' && Number.isFinite(options.reuseProbes)
-      ? Math.max(0, Math.min(3, Math.round(options.reuseProbes)))
-      : 2
     const bridgeUrl = (process.env.DSH_URNETWORK_BRIDGE_URL || process.env.HTTPS_PROXY || '').trim() || null
 
     const canProbeCurrent =
@@ -1255,7 +1096,6 @@ export function apply(ctx) {
       attemptsLimit,
       requireResidential,
       canProbeCurrent,
-      reuseProbes,
       ensureCurrentEnabled: async () => {
         if (!state.enabled) {
           state.enabled = true
@@ -1277,7 +1117,6 @@ export function apply(ctx) {
       maxScore,
       passed: screened.passed,
       rateLimited: screened.rateLimited,
-      measurementDown: screened.measurementDown,
       provisionsUsed: screened.provisionsUsed,
       attempts: screened.attempts,
     }
@@ -1290,7 +1129,6 @@ export function apply(ctx) {
       ok: true,
       passed: screened.passed,
       rateLimited: screened.rateLimited,
-      measurementDown: screened.measurementDown,
       provisionsUsed: screened.provisionsUsed,
       maxScore,
       requireResidential,
@@ -1299,7 +1137,6 @@ export function apply(ctx) {
       status: publicStatus(lastBridgeInfo, balance),
     }
     if (screened.rateLimitError) resObj.rateLimitError = screened.rateLimitError
-    if (screened.measurementError) resObj.measurementError = screened.measurementError
     return resObj
   }
 
