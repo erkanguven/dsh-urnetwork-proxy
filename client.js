@@ -404,6 +404,9 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const [cleanLog, setCleanLog] = React.useState(null)
+      const [showCleanLog, setShowCleanLog] = React.useState(false)
+
       const handleCleanRotate = async () => {
         if (busy) return
         setBusy('clean')
@@ -424,15 +427,24 @@ window.__ModuleLoader__.load({
             setSharedStatus(res.status)
           }
           if (res?.exitIp) setExitIp(res.exitIp)
+          if (Array.isArray(res?.attempts)) {
+            setCleanLog({
+              at: new Date().toISOString(),
+              maxScore: res.maxScore ?? 20,
+              passed: Boolean(res.passed),
+              attempts: res.attempts,
+            })
+            setShowCleanLog(true)
+          }
           const tried = Array.isArray(res?.attempts) ? res.attempts.length : 1
           const scoreTxt = res?.exitIp?.purity?.score !== null && res?.exitIp?.purity?.score !== undefined
-            ? `Score ${res.exitIp.purity.score}`
-            : 'Score N/A'
+            ? `Risk ${res.exitIp.purity.score}/100`
+            : 'Risk N/A'
           const labelTxt = res?.exitIp?.purity?.label || 'Unknown'
           if (res?.passed) {
             setNotice(`Clean residential IP found on attempt ${tried} (${scoreTxt} · ${labelTxt})`)
           } else {
-            setNotice(`Checked ${tried} exits without hitting <=${res?.maxScore ?? 20}; active exit: ${scoreTxt} · ${labelTxt}`)
+            setNotice(`Checked ${tried} exits without hitting Risk <=${res?.maxScore ?? 20}/100; active exit: ${scoreTxt} · ${labelTxt}`)
           }
         } catch (err) {
           setError(err.message)
@@ -464,26 +476,29 @@ window.__ModuleLoader__.load({
       const renderPurityBadge = (info) => {
         const purity = info?.purity
         if (!purity) return null
-        const colorMap = {
-          pristine: '#16a34a',
-          clean: '#22c55e',
-          usable: '#d97706',
-          risky: '#dc2626',
-          unknown: '#64748b',
+        const styleMap = {
+          pristine: { bg: 'rgba(22,163,74,0.16)', border: 'rgba(22,163,74,0.45)', fg: '#15803d' },
+          clean: { bg: 'rgba(34,197,94,0.16)', border: 'rgba(34,197,94,0.45)', fg: '#15803d' },
+          usable: { bg: 'rgba(217,119,6,0.16)', border: 'rgba(217,119,6,0.45)', fg: '#b45309' },
+          risky: { bg: 'rgba(220,38,38,0.16)', border: 'rgba(220,38,38,0.45)', fg: '#b91c1c' },
+          unknown: { bg: 'rgba(100,116,139,0.16)', border: 'rgba(100,116,139,0.4)', fg: '#475569' },
         }
-        const bg = colorMap[purity.tier] || '#64748b'
+        const st = styleMap[purity.tier] || styleMap.unknown
         const typeText = purity.datacenter ? 'Datacenter' : (purity.residential === true ? 'Residential' : 'IP')
-        const scoreText = purity.score !== null && purity.score !== undefined ? `Score ${purity.score}` : 'Unscored'
+        const scoreText = purity.score !== null && purity.score !== undefined ? `Risk ${purity.score}/100` : 'Unscored'
         return h('span', {
           style: {
-            padding: '1px 7px',
+            display: 'inline-flex',
+            alignItems: 'center',
+            padding: '2px 8px',
             borderRadius: '999px',
             fontSize: '11px',
             fontWeight: 600,
-            color: '#fff',
-            background: bg,
+            color: st.fg,
+            background: st.bg,
+            border: `1px solid ${st.border}`,
           },
-          title: `IPPure ${typeText} · ${scoreText} (${purity.label})`,
+          title: `IPPure Fraud Risk (lower is cleaner): 0–10 Pristine · 11–20 Clean · 21–35 Usable · >35 or Datacenter Risky`,
         }, `${typeText} · ${scoreText} · ${purity.label}`)
       }
 
@@ -750,6 +765,99 @@ window.__ModuleLoader__.load({
                     }, 'Reset counters')
                   : null,
               ),
+
+              // Compact Risk scale legend + toggle for Clean IP screening attempts list
+              h('div', {
+                style: {
+                  marginTop: '6px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '8px',
+                  flexWrap: 'wrap',
+                  fontSize: '11px',
+                  opacity: 0.72,
+                },
+              },
+                h('span', null,
+                  'IPPure Fraud Risk (lower = cleaner): ',
+                  h('strong', { style: { color: '#15803d' } }, '0–10 Pristine'),
+                  ' · ',
+                  h('strong', { style: { color: '#15803d' } }, '11–20 Clean'),
+                  ' · ',
+                  h('strong', { style: { color: '#b45309' } }, '21–35 Usable'),
+                  ' · ',
+                  h('strong', { style: { color: '#b91c1c' } }, '36+ / Datacenter Risky'),
+                ),
+                (cleanLog || status?.lastCleanRun)?.attempts?.length
+                  ? h('button', {
+                      type: 'button',
+                      onClick: () => setShowCleanLog((v) => !v),
+                      style: {
+                        background: 'none',
+                        border: '1px solid var(--border-color, rgba(127,127,127,0.3))',
+                        borderRadius: '999px',
+                        color: 'inherit',
+                        fontSize: '11px',
+                        cursor: 'pointer',
+                        padding: '1px 8px',
+                      },
+                    }, `${showCleanLog ? '▾' : '▸'} Screening log (${(cleanLog || status.lastCleanRun).attempts.length})`)
+                  : null,
+              ),
+
+              showCleanLog && (cleanLog || status?.lastCleanRun)?.attempts?.length
+                ? h('div', {
+                    style: {
+                      marginTop: '6px',
+                      padding: '6px 8px',
+                      borderRadius: '7px',
+                      background: 'var(--bg-primary, rgba(127,127,127,0.05))',
+                      border: '1px solid var(--border-color, rgba(127,127,127,0.18))',
+                      fontSize: '11.5px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '4px',
+                      maxHeight: '150px',
+                      overflowY: 'auto',
+                    },
+                  },
+                    ...(cleanLog || status.lastCleanRun).attempts.map((a) =>
+                      h('div', {
+                        key: `att-${a.attempt}-${a.ip || 'err'}`,
+                        style: {
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '8px',
+                          flexWrap: 'wrap',
+                          padding: '2px 4px',
+                          borderRadius: '5px',
+                          background: a.passed ? 'rgba(22,163,74,0.08)' : 'transparent',
+                        },
+                      },
+                        h('span', { style: { fontWeight: 600, minWidth: '22px', opacity: 0.7 } }, `#${a.attempt}`),
+                        h('span', { style: { fontFamily: 'monospace', minWidth: '108px' } }, a.ip || 'probe failed'),
+                        h('span', {
+                          style: {
+                            fontWeight: 600,
+                            color: a.passed ? '#15803d' : (a.tier === 'usable' ? '#b45309' : '#b91c1c'),
+                            minWidth: '92px',
+                          },
+                        }, a.score !== null && a.score !== undefined ? `Risk ${a.score}/100` : (a.error ? 'Error' : 'Unscored')),
+                        h('span', { style: { opacity: 0.78 } }, a.residential === true ? 'Residential' : (a.residential === false ? 'Datacenter' : 'Unknown')),
+                        a.org ? h('span', { style: { opacity: 0.65, flex: '1 1 120px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: a.org }, a.org) : null,
+                        a.latencyMs !== null && a.latencyMs !== undefined ? h('span', { style: { opacity: 0.65 } }, `${a.latencyMs} ms`) : null,
+                        h('span', {
+                          style: {
+                            marginLeft: 'auto',
+                            fontWeight: 600,
+                            color: a.passed ? '#15803d' : '#b91c1c',
+                          },
+                        }, a.passed ? '✓ Selected' : '✗ Skipped'),
+                      ),
+                    ),
+                  )
+                : null,
             )
           : null,
 

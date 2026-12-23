@@ -461,6 +461,7 @@ export function apply(ctx) {
     autoHealMaxScore: 20,
     lastHeal: null,
     lastReputation: null,
+    lastCleanRun: null,
   }
   let locationsCache = { fetchedAt: 0, items: [] }
   let balanceCache = { fetchedAt: 0, value: null }
@@ -502,6 +503,7 @@ export function apply(ctx) {
           : 20,
         lastHeal: loaded.lastHeal && typeof loaded.lastHeal === 'object' ? loaded.lastHeal : null,
         lastReputation: loaded.lastReputation && typeof loaded.lastReputation === 'object' ? loaded.lastReputation : null,
+        lastCleanRun: loaded.lastCleanRun && typeof loaded.lastCleanRun === 'object' ? loaded.lastCleanRun : null,
       }
     }
     await pushStateToBridge()
@@ -556,6 +558,7 @@ export function apply(ctx) {
       autoHealMaxScore: state.autoHealMaxScore ?? 20,
       lastHeal: state.lastHeal || null,
       lastReputation: state.lastReputation || null,
+      lastCleanRun: state.lastCleanRun || null,
       balance: balance || null,
       activeClient: state.activeClient
         ? {
@@ -1001,10 +1004,17 @@ export function apply(ctx) {
       }
     }
 
+    state.lastCleanRun = {
+      at: new Date().toISOString(),
+      location: targetLocation.name || targetLocation.key,
+      maxScore,
+      passed,
+      attempts,
+    }
     if (lastRep) {
       state.lastReputation = { ...lastRep, checkedAt: new Date().toISOString() }
-      await saveState()
     }
+    await saveState()
     const balance = await getBalance(true).catch(() => balanceCache.value)
     return {
       ok: true,
