@@ -220,7 +220,6 @@ window.__ModuleLoader__.load({
       const [status, setStatus] = React.useState(sharedStatus)
       const [locations, setLocations] = React.useState([])
       const [search, setSearch] = React.useState('')
-      const [authMode, setAuthMode] = React.useState('apiKey')
       const [credential, setCredential] = React.useState('')
       const [busy, setBusy] = React.useState('')
       const [error, setError] = React.useState('')
@@ -285,9 +284,10 @@ window.__ModuleLoader__.load({
         setError('')
         setNotice('')
         try {
-          const body = authMode === 'apiKey'
-            ? { apiKey: credential.trim() }
-            : { authCode: credential.trim() }
+          const trimmed = credential.trim()
+          const body = trimmed.startsWith('urn_')
+            ? { apiKey: trimmed }
+            : { authCode: trimmed }
           const next = await apiFetch('/auth', { method: 'POST', body: JSON.stringify(body) })
           setStatus(next)
           setSharedStatus(next)
@@ -757,24 +757,12 @@ window.__ModuleLoader__.load({
         !status?.authenticated
           ? h('div', { style: cardStyle({ flexShrink: 0 }) },
               h('div', { style: { fontWeight: 600, fontSize: '13.5px', marginBottom: '8px' } }, 'Connect URnetwork Account'),
-              h('div', { style: { display: 'flex', gap: '6px', marginBottom: '8px' } },
-                h('button', {
-                  type: 'button',
-                  style: buttonStyle(authMode === 'apiKey' ? 'primary' : 'default'),
-                  onClick: () => setAuthMode('apiKey'),
-                }, 'API Key (Recommended)'),
-                h('button', {
-                  type: 'button',
-                  style: buttonStyle(authMode === 'authCode' ? 'primary' : 'default'),
-                  onClick: () => setAuthMode('authCode'),
-                }, 'Auth Code'),
-              ),
               h('form', { onSubmit: handleAuth, style: { display: 'flex', gap: '8px', alignItems: 'center' } },
                 h('input', {
                   type: 'password',
                   value: credential,
                   onChange: (e) => setCredential(e.target.value),
-                  placeholder: authMode === 'apiKey' ? 'Paste urn_... API key from ur.io' : 'Paste one-time Auth Code from ur.io',
+                  placeholder: 'Paste Auth Code from ur.io',
                   style: inputStyle(),
                   autoComplete: 'off',
                 }),
@@ -782,10 +770,10 @@ window.__ModuleLoader__.load({
                   type: 'submit',
                   style: buttonStyle('primary', Boolean(busy) || !credential.trim()),
                   disabled: Boolean(busy) || !credential.trim(),
-                }, busy === 'auth' ? 'Signing in…' : 'Save'),
+                }, busy === 'auth' ? 'Signing in…' : 'Sign In'),
               ),
               h('div', { style: { fontSize: '11.5px', opacity: 0.68, marginTop: '6px' } },
-                'Credentials are stored with 0600 permissions under $DSH_HOME and never exposed to shell env vars.',
+                'Auth Code automatically upgrades to a persistent key (stored 0600 under $DSH_HOME).',
               ),
             )
           : null,
