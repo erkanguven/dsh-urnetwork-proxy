@@ -322,6 +322,7 @@ window.__ModuleLoader__.load({
           void probeExitIpSilent()
         } catch (err) {
           setError(err.message)
+          void loadStatus(false)
         } finally {
           setBusy('')
         }
@@ -399,6 +400,7 @@ window.__ModuleLoader__.load({
           setExitIp(info)
         } catch (err) {
           setError(err.message)
+          void loadStatus(false)
         } finally {
           setBusy('')
         }
@@ -413,12 +415,13 @@ window.__ModuleLoader__.load({
         setError('')
         setNotice('')
         try {
+          const isPro = Boolean(status?.balance?.pro)
           const res = await apiFetch('/clean-rotate', {
             method: 'POST',
             body: JSON.stringify({
               location: status?.location || BEST_AVAILABLE,
               maxScore: status?.autoHealMaxScore ?? 20,
-              maxAttempts: 6,
+              maxAttempts: isPro ? 6 : 3,
               requireResidential: true,
             }),
           })
@@ -437,17 +440,30 @@ window.__ModuleLoader__.load({
             setShowCleanLog(true)
           }
           const tried = Array.isArray(res?.attempts) ? res.attempts.length : 1
+          const provUsed = typeof res?.provisionsUsed === 'number' ? res.provisionsUsed : tried
+          const provTxt = provUsed === 0 ? '0 proxy rotations' : `${provUsed} new ${provUsed === 1 ? 'proxy' : 'proxies'}`
           const scoreTxt = res?.exitIp?.purity?.score !== null && res?.exitIp?.purity?.score !== undefined
             ? `Risk ${res.exitIp.purity.score}/100`
             : 'Risk N/A'
           const labelTxt = res?.exitIp?.purity?.label || 'Unknown'
-          if (res?.passed) {
-            setNotice(`Clean residential IP found on attempt ${tried} (${scoreTxt} · ${labelTxt})`)
+          if (res?.passed && provUsed === 0) {
+            setNotice(
+              tried === 1
+                ? `Current exit is already clean residential (${scoreTxt} · ${labelTxt} · 0 quota used)`
+                : `Clean residential IP found on existing proxy after ${tried} checks (${scoreTxt} · ${labelTxt} · 0 quota used)`,
+            )
+          } else if (res?.passed) {
+            setNotice(`Clean residential IP found on check ${tried} (${provTxt} · ${scoreTxt} · ${labelTxt})`)
+          } else if (res?.measurementDown) {
+            setError(res.measurementError || `Measurement service unavailable (${provTxt}); stopped rotating to preserve active proxy & quota.`)
+          } else if (res?.rateLimited) {
+            setNotice(`Checked ${tried} exit(s) (${provTxt}) before hitting URnetwork create rate limit (Free: 5/min — wait ~60s); kept active exit: ${scoreTxt} · ${labelTxt}`)
           } else {
-            setNotice(`Checked ${tried} exits without hitting Risk <=${res?.maxScore ?? 20}/100; active exit: ${scoreTxt} · ${labelTxt}`)
+            setNotice(`Checked ${tried} exit(s) (${provTxt}) without hitting Risk <=${res?.maxScore ?? 20}/100; active exit: ${scoreTxt} · ${labelTxt}`)
           }
         } catch (err) {
           setError(err.message)
+          void loadStatus(false)
         } finally {
           setBusy('')
         }
@@ -605,7 +621,7 @@ window.__ModuleLoader__.load({
                         style: buttonStyle('primary', Boolean(busy)),
                         disabled: Boolean(busy),
                         onClick: handleCleanRotate,
-                        title: `Screen up to 6 exits for a clean residential IP (IPPure score <= ${status?.autoHealMaxScore ?? 20})`,
+                        title: `Checks current exit first, re-probes existing proxy, then rotates only if needed (IPPure score <= ${status?.autoHealMaxScore ?? 20})`,
                       }, busy === 'clean' ? 'Screening…' : 'Clean IP'),
                       h('button', {
                         key: 'rotate',
@@ -823,8 +839,11 @@ window.__ModuleLoader__.load({
                       overflowY: 'auto',
                     },
                   },
-                    ...(cleanLog || status.lastCleanRun).attempts.map((a) =>
-                      h('div', {
+                    ...(cleanLog || status.lastCleanRun).attempts.map((a) => {
+                      const actTag = a.action === 'check_current'
+                        ? 'Current'
+                        : (a.action === 'reprobe_existing' ? 'Re-probe' : (a.action === 'new_proxy' ? 'New proxy' : ''))
+                      return h('div', {
                         key: `att-${a.attempt}-${a.ip || 'err'}`,
                         style: {
                           display: 'flex',
@@ -837,6 +856,17 @@ window.__ModuleLoader__.load({
                         },
                       },
                         h('span', { style: { fontWeight: 600, minWidth: '22px', opacity: 0.7 } }, `#${a.attempt}`),
+                        actTag
+                          ? h('span', {
+                              style: {
+                                fontSize: '10.5px',
+                                padding: '0 5px',
+                                borderRadius: '4px',
+                                background: 'rgba(127,127,127,0.16)',
+                                opacity: 0.85,
+                              },
+                            }, actTag)
+                          : null,
                         h('span', { style: { fontFamily: 'monospace', minWidth: '108px' } }, a.ip || 'probe failed'),
                         h('span', {
                           style: {
@@ -855,8 +885,8 @@ window.__ModuleLoader__.load({
                             color: a.passed ? '#166534' : '#c2410c',
                           },
                         }, a.passed ? '✓ Selected' : '⚠ Skipped'),
-                      ),
-                    ),
+                      )
+                    }),
                   )
                 : null,
             )

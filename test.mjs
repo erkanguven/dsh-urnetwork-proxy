@@ -5,6 +5,7 @@ import {
   buildLocationConfig,
   fetchProviderLocations,
   fetchSubscriptionBalance,
+  listActiveProxies,
   loginWithAuthCode,
   normalizeLocations,
   provisionHostedProxy,
@@ -18,6 +19,7 @@ import {
   parseIpInfoJson,
   parseIpPureJson,
   pushRecentLocation,
+  runSmartCleanScreen,
   toggleFavoriteLocation,
 } from './index.js'
 
@@ -212,4 +214,178 @@ test('classifyIpPurity and meetsPurityGate enforce residential 4-tier thresholds
   const unknown = classifyIpPurity({})
   assert.equal(unknown.tier, 'unknown')
   assert.equal(meetsPurityGate({ purity: unknown }, { maxScore: 50 }), false)
+})
+
+test('provisionHostedProxy distinguishes 5/min rateLimit from active-proxy clientLimit and supports listActiveProxies schemas', async () => {
+  let mode = 'rate'
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json')
+    if (req.url === '/network/auth-client') {
+      if (mode === 'rate') {
+        res.end(JSON.stringify({
+          error: {
+            client_limit_exceeded: true,
+            upgrade_required: true,
+            message: 'Your plan allows 5 new proxies a minute. Try again in a minute, or upgrade to UR Pro for more.',
+          },
+        }))
+      } else if (mode === 'cap') {
+        res.end(JSON.stringify({
+          error: {
+            client_limit_exceeded: true,
+            upgrade_required: true,
+            message: "Your plan's limit of 1 active proxy is reached. Remove proxies you no longer use.",
+          },
+        }))
+      } else {
+        res.end(JSON.stringify({
+          client_id: 'cid-url',
+          proxy_config_result: {
+            https_proxy_url: 'https://tok99.proxy.ur.io:8443',
+          },
+        }))
+      }
+    } else if (req.url === '/network/proxies') {
+      res.end(JSON.stringify({
+        proxies: [
+          { proxy_client: { client_id: 'cid-a', description: 'dsh-urnetwork-proxy' } },
+        ],
+      }))
+    } else {
+      res.statusCode = 404
+      res.end('{}')
+    }
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const apiBase = `http://127.0.0.1:${server.address().port}`
+  try {
+    await assert.rejects(
+      () => provisionHostedProxy('urn_key', null, { apiBase }),
+      (err) => err.rateLimit === true && err.clientLimit === false,
+    )
+    mode = 'cap'
+    await assert.rejects(
+      () => provisionHostedProxy('urn_key', null, { apiBase }),
+      (err) => err.rateLimit === false && err.clientLimit === true,
+    )
+    mode = 'url'
+    const c = await provisionHostedProxy('urn_key', null, { apiBase })
+    assert.equal(c.host, 'tok99.proxy.ur.io')
+    assert.equal(c.port, 8443)
+
+    const list = await listActiveProxies('urn_key', { apiBase })
+    assert.deepEqual(list, [{ clientId: 'cid-a', description: 'dsh-urnetwork-proxy' }])
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+test('runSmartCleanScreen covers Stage 1, Stage 2, Stage 3 sticky fallback, rate-limit stop, and measurement-path guards', async () => {
+  const mkRep = (ip, score, isResidential) => ({
+    ip,
+    country: 'DE',
+    city: 'Berlin',
+    org: 'AS3320 Telekom',
+    fraudScore: score,
+    isResidential,
+    purity: classifyIpPurity({ fraudScore: score, isResidential }),
+    latencyMs: 30,
+  })
+
+  // Stage 1: current exit already clean -> 0 provisions
+  let provisions = 0
+  const s1 = await runSmartCleanScreen({
+    canProbeCurrent: true,
+    probeReputation: async () => mkRep('79.1.2.3', 5, true),
+    provisionFreshExit: async () => { provisions += 1; return { available: true } },
+    hasActiveClient: () => true,
+  })
+  assert.equal(s1.passed, true)
+  assert.equal(s1.provisionsUsed, 0)
+  assert.equal(provisions, 0)
+  assert.deepEqual(s1.attempts.map((a) => a.action), ['check_current'])
+
+  // Stage 2: dirty current -> re-probe on existing proxy returns clean -> 0 provisions
+  let calls = 0
+  const s2 = await runSmartCleanScreen({
+    canProbeCurrent: true,
+    probeReputation: async () => {
+      calls += 1
+      return calls === 1 ? mkRep('2.58.84.163', 50, false) : mkRep('84.19.22.10', 8, true)
+    },
+    provisionFreshExit: async () => { provisions += 1; return { available: true } },
+    hasActiveClient: () => true,
+  })
+  assert.equal(s2.passed, true)
+  assert.equal(s2.provisionsUsed, 0)
+  assert.deepEqual(s2.attempts.map((a) => a.action), ['check_current', 'reprobe_existing'])
+
+  // Stage 3: sticky IP exits Stage 2 early (1 re-probe), provisions 1 new proxy, stops gracefully on rate limit
+  let pCount = 0
+  const s3 = await runSmartCleanScreen({
+    canProbeCurrent: true,
+    attemptsLimit: 3,
+    probeReputation: async () => mkRep('2.58.84.163', 50, false),
+    provisionFreshExit: async () => {
+      pCount += 1
+      if (pCount >= 2) {
+        const err = new Error('5 new proxies a minute')
+        err.status = 429
+        err.rateLimit = true
+        throw err
+      }
+      return { available: true }
+    },
+    hasActiveClient: () => true,
+  })
+  assert.equal(s3.passed, false)
+  assert.equal(s3.rateLimited, true)
+  assert.equal(s3.provisionsUsed, 1)
+  assert.deepEqual(s3.attempts.map((a) => a.action), ['check_current', 'reprobe_existing', 'new_proxy'])
+
+  // Measurement guard Variant A: unscored fallback (tier=unknown) + direct IPPure down -> 0 provisions
+  let maProv = 0
+  const ma = await runSmartCleanScreen({
+    canProbeCurrent: true,
+    probeReputation: async () => ({ ip: '198.51.100.5', purity: classifyIpPurity({}) }),
+    probeOracleDirect: async () => ({ ippureOk: false, egressOk: null, error: 'IPPure 503' }),
+    provisionFreshExit: async () => { maProv += 1; return { available: true } },
+    hasActiveClient: () => true,
+  })
+  assert.equal(ma.passed, false)
+  assert.equal(ma.measurementDown, true)
+  assert.equal(ma.provisionsUsed, 0)
+  assert.equal(maProv, 0)
+
+  // Measurement guard Variant B1: bridge transport error + direct IPPure & Cloudflare down -> 0 provisions
+  let mbProv = 0
+  const mb1 = await runSmartCleanScreen({
+    canProbeCurrent: true,
+    probeReputation: async () => { throw new Error('timed out') },
+    probeOracleDirect: async () => ({ ippureOk: false, egressOk: false, error: 'offline' }),
+    provisionFreshExit: async () => { mbProv += 1; return { available: true } },
+    hasActiveClient: () => true,
+  })
+  assert.equal(mb1.passed, false)
+  assert.equal(mb1.measurementDown, true)
+  assert.equal(mb1.provisionsUsed, 0)
+  assert.equal(mbProv, 0)
+
+  // Measurement guard Variant B2: dead proxy + healthy direct oracle -> rotates cleanly to new proxy
+  let b2Calls = 0
+  const mb2 = await runSmartCleanScreen({
+    canProbeCurrent: true,
+    probeReputation: async () => {
+      b2Calls += 1
+      if (b2Calls === 1) throw new Error('Proxy bridge returned HTTP 502')
+      return mkRep('84.19.22.99', 6, true)
+    },
+    probeOracleDirect: async () => ({ ippureOk: true, egressOk: true, error: '' }),
+    provisionFreshExit: async () => ({ available: true }),
+    hasActiveClient: () => true,
+  })
+  assert.equal(mb2.passed, true)
+  assert.equal(mb2.measurementDown, false)
+  assert.equal(mb2.provisionsUsed, 1)
+  assert.deepEqual(mb2.attempts.map((a) => a.action), ['check_current', 'new_proxy'])
 })

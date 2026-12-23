@@ -1,4 +1,5 @@
 import http from 'node:http'
+import https from 'node:https'
 import net from 'node:net'
 import tls from 'node:tls'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
@@ -25,6 +26,8 @@ const LOCATIONS_CACHE_MS = 5 * 60 * 1000
 const BALANCE_CACHE_MS = 2 * 60 * 1000
 const MAX_RECENT_LOCATIONS = 4
 const MAX_FAVORITE_LOCATIONS = 12
+export const FREE_CREATE_WINDOW_MS = 65_000
+export const FREE_CREATE_SOFT_LIMIT = 4
 
 const BEST_AVAILABLE_LOCATION = {
   key: 'best_available',
@@ -400,6 +403,254 @@ export async function probeExitReputationViaBridge(bridgeUrlStr, timeoutMs = 12_
   }
 }
 
+function directHttpsGet(host, path, { accept = 'application/json', timeoutMs = 6_000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = https.request({
+      hostname: host,
+      port: 443,
+      path,
+      method: 'GET',
+      headers: {
+        Host: host,
+        Accept: accept,
+        'User-Agent': 'dsh-urnetwork-proxy/0.1.0',
+        Connection: 'close',
+      },
+      timeout: timeoutMs,
+    }, (res) => {
+      const chunks = []
+      let total = 0
+      res.on('data', (chunk) => {
+        total += chunk.length
+        if (total <= 256 * 1024) chunks.push(chunk)
+      })
+      res.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8').trim()
+        const code = res.statusCode || 0
+        if (code < 200 || code >= 300) {
+          return reject(new Error(`${host} returned HTTP ${code}`))
+        }
+        resolve(body)
+      })
+    })
+    req.on('timeout', () => req.destroy(new Error(`${host} direct probe timed out after ${timeoutMs}ms`)))
+    req.on('error', reject)
+    req.end()
+  })
+}
+
+/**
+ * Verifies the measurement oracle directly (bypassing the local proxy bridge)
+ * before burning proxy-create quota on failed or unscored Clean IP probes.
+ */
+export async function probeMeasurementOracleDirect(timeoutMs = 6_000, checkEgress = true) {
+  let ippureErr = ''
+  try {
+    const body = await directHttpsGet('my.ippure.com', '/v1/info', { accept: 'application/json', timeoutMs })
+    if (parseIpPureJson(body)) {
+      return { ippureOk: true, egressOk: true, error: '' }
+    }
+    ippureErr = 'IPPure returned invalid JSON'
+  } catch (err) {
+    ippureErr = String(err?.message || err)
+  }
+
+  if (!checkEgress) {
+    return { ippureOk: false, egressOk: null, error: ippureErr }
+  }
+
+  let egressErr = ''
+  try {
+    const trace = await directHttpsGet('www.cloudflare.com', '/cdn-cgi/trace', { accept: 'text/plain', timeoutMs })
+    if (parseCloudflareTrace(trace)) {
+      return { ippureOk: false, egressOk: true, error: ippureErr }
+    }
+    egressErr = 'Cloudflare trace returned invalid response'
+  } catch (err) {
+    egressErr = String(err?.message || err)
+  }
+
+  return {
+    ippureOk: false,
+    egressOk: false,
+    error: [ippureErr, egressErr].filter(Boolean).join('; '),
+  }
+}
+
+/**
+ * Three-stage quota-saving Clean IP screener with measurement-path health gate:
+ *   Stage 1 (check_current, 0 quota): probe existing live proxy first.
+ *   Stage 2 (reprobe_existing, 0 quota): re-probe over up to 2 fresh TCP/CONNECT
+ *     tunnels on the same proxy; exit early if exit stays sticky on the same IP.
+ *   Stage 3 (new_proxy): provision fresh proxy exits only when needed and oracle is up.
+ */
+export async function runSmartCleanScreen({
+  maxScore = 20,
+  attemptsLimit = 3,
+  requireResidential = true,
+  canProbeCurrent = false,
+  reuseProbes = 2,
+  ensureCurrentEnabled = async () => null,
+  probeReputation,
+  probeOracleDirect = probeMeasurementOracleDirect,
+  provisionFreshExit,
+  hasActiveClient = () => false,
+}) {
+  const attempts = []
+  let lastBridgeInfo = null
+  let lastRep = null
+  let passed = false
+  let rateLimited = false
+  let rateLimitError = ''
+  let measurementDown = false
+  let measurementError = ''
+  let provisionsUsed = 0
+
+  const probeOnce = async (actionName) => {
+    let rep = null
+    let probeErr = ''
+    try {
+      rep = await probeReputation()
+    } catch (err) {
+      probeErr = String(err?.message || err)
+    }
+    const okGate = rep !== null && meetsPurityGate(rep, { maxScore, requireResidential })
+    attempts.push({
+      attempt: attempts.length + 1,
+      action: actionName,
+      ip: rep?.ip || null,
+      country: rep?.country || '',
+      city: rep?.city || '',
+      org: rep?.org || '',
+      score: rep?.purity?.score ?? null,
+      tier: rep?.purity?.tier || (probeErr ? 'error' : 'unknown'),
+      residential: rep?.purity?.residential ?? null,
+      latencyMs: rep?.latencyMs ?? null,
+      passed: okGate,
+      error: probeErr || undefined,
+    })
+    return { rep, okGate, probeErr }
+  }
+
+  const isMeasurementFailure = (rep, probeErr) => Boolean(probeErr) || Boolean(rep && rep?.purity?.tier === 'unknown')
+
+  const checkOracleDown = async (rep, probeErr) => {
+    if (rep && !probeErr && rep?.purity?.tier === 'unknown') {
+      const oracle = await probeOracleDirect(6_000, false)
+      if (!oracle?.ippureOk) {
+        return {
+          down: true,
+          reason: `Measurement oracle (IPPure) is unreachable (${oracle?.error || 'no score'}); kept active proxy without rotating.`,
+        }
+      }
+      return { down: false, reason: '' }
+    }
+    if (probeErr) {
+      const oracle = await probeOracleDirect(6_000, true)
+      if (!oracle?.ippureOk && !oracle?.egressOk) {
+        return {
+          down: true,
+          reason: `Measurement path is unreachable directly (IPPure & Cloudflare failed: ${oracle?.error || probeErr}); kept active proxy without rotating.`,
+        }
+      }
+      return { down: false, reason: '' }
+    }
+    return { down: false, reason: '' }
+  }
+
+  if (canProbeCurrent) {
+    lastBridgeInfo = await ensureCurrentEnabled()
+    const { rep: rep0, okGate: ok0, probeErr: err0 } = await probeOnce('check_current')
+    if (rep0) lastRep = rep0
+    if (ok0) {
+      passed = true
+    } else {
+      const oracleCheck = await checkOracleDown(rep0, err0)
+      if (oracleCheck.down) {
+        measurementDown = true
+        measurementError = oracleCheck.reason
+      } else if (rep0 && !err0 && reuseProbes > 0) {
+        const firstIp = rep0.ip || null
+        for (let r = 0; r < reuseProbes; r += 1) {
+          const { rep: repR, okGate: okR, probeErr: errR } = await probeOnce('reprobe_existing')
+          if (repR) lastRep = repR
+          if (okR) {
+            passed = true
+            break
+          }
+          if (isMeasurementFailure(repR, errR)) {
+            const oCheck = await checkOracleDown(repR, errR)
+            if (oCheck.down) {
+              measurementDown = true
+              measurementError = oCheck.reason
+            }
+            break
+          }
+          if (firstIp && repR?.ip === firstIp) {
+            break
+          }
+        }
+      }
+    }
+  }
+
+  if (!passed && !measurementDown) {
+    let consecutiveMeasFailures = 0
+    for (let i = 0; i < attemptsLimit; i += 1) {
+      try {
+        lastBridgeInfo = await provisionFreshExit()
+      } catch (err) {
+        if (err?.rateLimit) {
+          rateLimited = true
+          rateLimitError = String(err?.message || err)
+          if (!attempts.length && !hasActiveClient()) throw err
+          break
+        }
+        if (attempts.length && hasActiveClient()) {
+          rateLimitError = String(err?.message || err)
+          break
+        }
+        throw err
+      }
+      provisionsUsed += 1
+      const { rep: repN, okGate: okN, probeErr: errN } = await probeOnce('new_proxy')
+      if (repN) lastRep = repN
+      if (okN) {
+        passed = true
+        break
+      }
+      if (isMeasurementFailure(repN, errN)) {
+        consecutiveMeasFailures += 1
+        const oCheck = await checkOracleDown(repN, errN)
+        if (oCheck.down) {
+          measurementDown = true
+          measurementError = oCheck.reason
+          break
+        }
+        if (consecutiveMeasFailures >= 2) {
+          measurementDown = true
+          measurementError = `Measurement probes failed on ${consecutiveMeasFailures} consecutive exits (${errN || 'unscored'}); stopped rotating to preserve quota.`
+          break
+        }
+      } else {
+        consecutiveMeasFailures = 0
+      }
+    }
+  }
+
+  return {
+    attempts,
+    lastBridgeInfo,
+    lastRep,
+    passed,
+    rateLimited,
+    rateLimitError,
+    measurementDown,
+    measurementError,
+    provisionsUsed,
+  }
+}
+
 export function isClientExpired(client, skewMs = 120_000) {
   if (!client || !client.host || !client.port) return true
   if (!client.expirationTime) return false
@@ -465,8 +716,22 @@ export function apply(ctx) {
   }
   let locationsCache = { fetchedAt: 0, items: [] }
   let balanceCache = { fetchedAt: 0, value: null }
+  let createTimestamps = []
   let busy = Promise.resolve()
   let lockActive = false
+
+  const recentCreateCount = () => {
+    const cutoff = Date.now() - FREE_CREATE_WINDOW_MS
+    createTimestamps = createTimestamps.filter((t) => t >= cutoff)
+    return createTimestamps.length
+  }
+
+  const recordCreateAttempt = () => {
+    const now = Date.now()
+    const cutoff = now - FREE_CREATE_WINDOW_MS
+    createTimestamps = createTimestamps.filter((t) => t >= cutoff)
+    createTimestamps.push(now)
+  }
 
   const withLock = (fn) => {
     const next = busy.then(async () => {
@@ -786,60 +1051,14 @@ export function apply(ctx) {
             return publicStatus(bridgeInfo)
           }
 
-          const previousClient = state.activeClient
-          let nextClient
-          let releasedPrevious = false
-
-          try {
-            // Pro-friendly order: provision new client first for zero-downtime switch.
-            nextClient = await provisionHostedProxy(auth.token, targetLocation)
-          } catch (err) {
-            // Free plan allows 1 active hosted proxy: release previous or orphaned
-            // dsh-urnetwork-proxy clients (e.g. after a dsh_home wipe) and retry once.
-            if (err?.clientLimit) {
-              if (previousClient?.clientId) {
-                await removeHostedClient(auth.token, previousClient.clientId)
-                releasedPrevious = true
-                nextClient = await provisionHostedProxy(auth.token, targetLocation)
-              } else {
-                const active = await listActiveProxies(auth.token)
-                const orphaned = active.filter((c) => c.description === 'dsh-urnetwork-proxy')
-                if (orphaned.length > 0) {
-                  for (const item of orphaned) {
-                    await removeHostedClient(auth.token, item.clientId)
-                  }
-                  nextClient = await provisionHostedProxy(auth.token, targetLocation)
-                } else {
-                  throw err
-                }
-              }
-            } else {
-              throw err
-            }
-          }
-
-          state = {
-            ...state,
-            enabled: true,
-            location: targetLocation,
-            activeClient: nextClient,
-            recentLocations: pushRecentLocation(state.recentLocations, targetLocation),
-          }
-          await saveState()
-          const [bridgeInfo, balance] = await Promise.all([
-            pushStateToBridge(),
-            getBalance(true),
-          ])
-
-          if (!releasedPrevious && previousClient?.clientId && previousClient.clientId !== nextClient.clientId) {
-            void removeHostedClient(auth.token, previousClient.clientId)
-          }
-
+          const bridgeInfo = await provisionFreshExit(targetLocation)
+          const balance = await getBalance(true).catch(() => balanceCache.value)
           return publicStatus(bridgeInfo, balance)
         })
         sendJson(res, 200, result)
       } catch (err) {
-        sendJson(res, 502, { ok: false, error: String(err?.message || err) })
+        const code = err?.rateLimit ? 429 : (err?.status && [400, 401, 403, 404, 429].includes(err.status) ? err.status : 502)
+        sendJson(res, code, { ok: false, error: String(err?.message || err) })
       }
     },
   })
@@ -898,6 +1117,7 @@ export function apply(ctx) {
           auth = { token: '', tokenType: '', networkName: '' }
           locationsCache = { fetchedAt: 0, items: [] }
           balanceCache = { fetchedAt: 0, value: null }
+          createTimestamps = []
           const bridgeInfo = await pushStateToBridge()
           await rm(AUTH_FILE, { force: true })
           await rm(STATE_FILE, { force: true })
@@ -913,32 +1133,80 @@ export function apply(ctx) {
     },
   })
 
+  async function clearBrokenClient() {
+    state = {
+      ...state,
+      activeClient: null,
+      enabled: false,
+    }
+    await saveState()
+    await pushStateToBridge()
+  }
+
   async function provisionFreshExit(targetLocation) {
     const previousClient = state.activeClient
     let nextClient
     let releasedPrevious = false
+    const isPro = Boolean(balanceCache?.value?.pro)
+    const hasLivePrevious = Boolean(previousClient?.clientId && !isClientExpired(previousClient))
+
+    // Protect a live working proxy on Free plan before deleting it when approaching
+    // URnetwork's 5 new proxies / minute hard rate limit.
+    if (!isPro && hasLivePrevious && recentCreateCount() >= FREE_CREATE_SOFT_LIMIT) {
+      const err = new Error(
+        'Approaching URnetwork Free plan rate limit (5 new proxies/min); '
+        + 'kept your current active proxy. Wait ~60s and try again.',
+      )
+      err.status = 429
+      err.rateLimit = true
+      throw err
+    }
+
+    // URnetwork counts refused create attempts against the Free plan's 5/min quota.
+    // On Free (1 active proxy cap), release the previous client first (1 create/rotation).
+    if (!isPro && previousClient?.clientId) {
+      await removeHostedClient(auth.token, previousClient.clientId)
+      releasedPrevious = true
+    }
 
     try {
+      recordCreateAttempt()
       nextClient = await provisionHostedProxy(auth.token, targetLocation)
     } catch (err) {
+      if (err?.rateLimit) {
+        if (releasedPrevious) await clearBrokenClient()
+        throw err
+      }
       if (err?.clientLimit) {
-        if (previousClient?.clientId) {
-          await removeHostedClient(auth.token, previousClient.clientId)
-          releasedPrevious = true
-          nextClient = await provisionHostedProxy(auth.token, targetLocation)
-        } else {
-          const active = await listActiveProxies(auth.token)
-          const orphaned = active.filter((c) => c.description === 'dsh-urnetwork-proxy')
-          if (orphaned.length > 0) {
-            for (const item of orphaned) {
-              await removeHostedClient(auth.token, item.clientId)
-            }
+        try {
+          if (!releasedPrevious && previousClient?.clientId) {
+            await removeHostedClient(auth.token, previousClient.clientId)
+            releasedPrevious = true
+            recordCreateAttempt()
             nextClient = await provisionHostedProxy(auth.token, targetLocation)
           } else {
-            throw err
+            const active = await listActiveProxies(auth.token)
+            const orphaned = active.filter((c) => c.description === 'dsh-urnetwork-proxy')
+            if (orphaned.length > 0) {
+              for (const item of orphaned) {
+                await removeHostedClient(auth.token, item.clientId)
+              }
+              recordCreateAttempt()
+              nextClient = await provisionHostedProxy(auth.token, targetLocation)
+            } else if (releasedPrevious) {
+              await new Promise((r) => setTimeout(r, 500))
+              recordCreateAttempt()
+              nextClient = await provisionHostedProxy(auth.token, targetLocation)
+            } else {
+              throw err
+            }
           }
+        } catch (retryErr) {
+          if (releasedPrevious) await clearBrokenClient()
+          throw retryErr
         }
       } else {
+        if (releasedPrevious) await clearBrokenClient()
         throw err
       }
     }
@@ -963,68 +1231,76 @@ export function apply(ctx) {
     const maxScore = typeof options.maxScore === 'number' && Number.isFinite(options.maxScore)
       ? Math.max(5, Math.min(50, Math.round(options.maxScore)))
       : (state.autoHealMaxScore ?? 20)
-    const maxAttempts = typeof options.maxAttempts === 'number' && Number.isFinite(options.maxAttempts)
-      ? Math.max(1, Math.min(10, Math.round(options.maxAttempts)))
-      : 6
+    const isPro = Boolean(balanceCache?.value?.pro)
+    const maxCap = isPro ? 10 : 4
+    const defaultAttempts = isPro ? 6 : 3
+    const attemptsLimit = typeof options.maxAttempts === 'number' && Number.isFinite(options.maxAttempts)
+      ? Math.max(1, Math.min(maxCap, Math.round(options.maxAttempts)))
+      : defaultAttempts
     const requireResidential = options.requireResidential !== false
+    const skipCurrent = Boolean(options.skipCurrent)
+    const reuseProbes = typeof options.reuseProbes === 'number' && Number.isFinite(options.reuseProbes)
+      ? Math.max(0, Math.min(3, Math.round(options.reuseProbes)))
+      : 2
     const bridgeUrl = (process.env.DSH_URNETWORK_BRIDGE_URL || process.env.HTTPS_PROXY || '').trim() || null
 
-    const attempts = []
-    let lastBridgeInfo = null
-    let lastRep = null
-    let passed = false
+    const canProbeCurrent =
+      !skipCurrent
+      && sameLocation(state.location, targetLocation)
+      && Boolean(state.activeClient)
+      && !isClientExpired(state.activeClient)
 
-    for (let i = 1; i <= maxAttempts; i += 1) {
-      lastBridgeInfo = await provisionFreshExit(targetLocation)
-      let rep = null
-      let probeErr = ''
-      try {
-        rep = await probeExitReputationViaBridge(bridgeUrl, 10_000)
-      } catch (err) {
-        probeErr = String(err?.message || err)
-      }
-      const okGate = rep !== null && meetsPurityGate(rep, { maxScore, requireResidential })
-      attempts.push({
-        attempt: i,
-        ip: rep?.ip || null,
-        country: rep?.country || '',
-        city: rep?.city || '',
-        org: rep?.org || '',
-        score: rep?.purity?.score ?? null,
-        tier: rep?.purity?.tier || (probeErr ? 'error' : 'unknown'),
-        residential: rep?.purity?.residential ?? null,
-        latencyMs: rep?.latencyMs ?? null,
-        passed: okGate,
-        error: probeErr || undefined,
-      })
-      if (rep) lastRep = rep
-      if (okGate) {
-        passed = true
-        break
-      }
-    }
+    const screened = await runSmartCleanScreen({
+      maxScore,
+      attemptsLimit,
+      requireResidential,
+      canProbeCurrent,
+      reuseProbes,
+      ensureCurrentEnabled: async () => {
+        if (!state.enabled) {
+          state.enabled = true
+          await saveState()
+          return pushStateToBridge()
+        }
+        return bridgeControlRequest('/status', { method: 'GET' })
+      },
+      probeReputation: () => probeExitReputationViaBridge(bridgeUrl, 10_000),
+      provisionFreshExit: () => provisionFreshExit(targetLocation),
+      hasActiveClient: () => Boolean(state.activeClient),
+    })
+
+    const lastBridgeInfo = screened.lastBridgeInfo || await bridgeControlRequest('/status', { method: 'GET' })
 
     state.lastCleanRun = {
       at: new Date().toISOString(),
       location: targetLocation.name || targetLocation.key,
       maxScore,
-      passed,
-      attempts,
+      passed: screened.passed,
+      rateLimited: screened.rateLimited,
+      measurementDown: screened.measurementDown,
+      provisionsUsed: screened.provisionsUsed,
+      attempts: screened.attempts,
     }
-    if (lastRep) {
-      state.lastReputation = { ...lastRep, checkedAt: new Date().toISOString() }
+    if (screened.lastRep) {
+      state.lastReputation = { ...screened.lastRep, checkedAt: new Date().toISOString() }
     }
     await saveState()
     const balance = await getBalance(true).catch(() => balanceCache.value)
-    return {
+    const resObj = {
       ok: true,
-      passed,
+      passed: screened.passed,
+      rateLimited: screened.rateLimited,
+      measurementDown: screened.measurementDown,
+      provisionsUsed: screened.provisionsUsed,
       maxScore,
       requireResidential,
-      attempts,
-      exitIp: lastRep,
+      attempts: screened.attempts,
+      exitIp: screened.lastRep,
       status: publicStatus(lastBridgeInfo, balance),
     }
+    if (screened.rateLimitError) resObj.rateLimitError = screened.rateLimitError
+    if (screened.measurementError) resObj.measurementError = screened.measurementError
+    return resObj
   }
 
   registerRoute({
@@ -1047,7 +1323,8 @@ export function apply(ctx) {
         const result = await withLock(() => cleanRotateLocked(targetLocation, body))
         sendJson(res, 200, result)
       } catch (err) {
-        sendJson(res, 502, { ok: false, error: String(err?.message || err) })
+        const code = err?.rateLimit ? 429 : (err?.status && [400, 401, 403, 404, 429].includes(err.status) ? err.status : 502)
+        sendJson(res, code, { ok: false, error: String(err?.message || err) })
       }
     },
   })
@@ -1130,7 +1407,7 @@ export function apply(ctx) {
           ctx.logger?.warn?.(`[dsh-urnetwork-proxy] auto-heal triggered after 2 failed probes: ${reason}`)
           const outcome = await withLock(() => cleanRotateLocked(
             state.location || BEST_AVAILABLE_LOCATION,
-            { maxScore: state.autoHealMaxScore ?? 20, maxAttempts: 3, requireResidential: true },
+            { maxScore: state.autoHealMaxScore ?? 20, maxAttempts: 3, requireResidential: true, skipCurrent: true },
           ))
           state.lastHeal = {
             at: new Date().toISOString(),

@@ -226,34 +226,65 @@ export async function provisionHostedProxy(token, location, opts = {}) {
   })
 
   const apiErr = data?.error
-  const clientLimit =
+  const errMsg = extractErrorMessage(data, '')
+  const errLow = errMsg.toLowerCase()
+  const rateLimit =
+    errLow.includes('a minute')
+    || errLow.includes('per minute')
+    || errLow.includes('new proxies')
+    || errLow.includes('rate limit')
+    || errLow.includes('try again in')
+  const clientLimit = !rateLimit && (
     status === 402
     || Boolean(apiErr && typeof apiErr === 'object' && (apiErr.client_limit_exceeded || apiErr.upgrade_required))
-    || /client[_ ]limit|upgrade[_ ]required/i.test(extractErrorMessage(data, ''))
+    || /client[_ ]limit|active proxy|upgrade[_ ]required/i.test(errMsg)
+  )
 
   if (status < 200 || status >= 300 || apiErr) {
     const err = new Error(extractErrorMessage(data, `Failed to provision proxy (HTTP ${status})`))
     err.status = status
     err.clientLimit = clientLimit
+    err.rateLimit = rateLimit
     throw err
   }
 
   const pr = data?.proxy_config_result
-  if (!pr || !pr.proxy_host || (!pr.https_proxy_port && !pr.http_proxy_port)) {
+  if (!pr || typeof pr !== 'object') {
     throw new Error('URnetwork returned an incomplete proxy configuration')
   }
 
-  const useHttps = Boolean(pr.https_proxy_port && pr.auth_token)
-  const host = useHttps ? `${pr.auth_token}.${pr.proxy_host}` : pr.proxy_host
-  const port = Number(useHttps ? pr.https_proxy_port : pr.http_proxy_port)
-  const scheme = useHttps ? 'https' : 'http'
+  const httpsUrl = typeof pr.https_proxy_url === 'string' ? pr.https_proxy_url.trim() : ''
+  let scheme = ''
+  let host = ''
+  let port = 0
+  let proxyHost = ''
+  if (pr.proxy_host && pr.https_proxy_port && pr.auth_token) {
+    scheme = 'https'
+    host = `${pr.auth_token}.${pr.proxy_host}`
+    port = Number(pr.https_proxy_port)
+    proxyHost = String(pr.proxy_host)
+  } else if (httpsUrl.toLowerCase().startsWith('https://')) {
+    const parsedUrl = new URL(httpsUrl)
+    scheme = 'https'
+    host = parsedUrl.hostname
+    port = Number(parsedUrl.port || 443)
+    proxyHost = String(pr.proxy_host || host)
+  } else if (pr.proxy_host && pr.http_proxy_port) {
+    scheme = 'http'
+    host = String(pr.proxy_host)
+    port = Number(pr.http_proxy_port)
+    proxyHost = String(pr.proxy_host)
+  }
+  if (!host || !port) {
+    throw new Error('URnetwork returned an incomplete proxy configuration')
+  }
 
   return {
     clientId: data.client_id || pr.instance_id || '',
     scheme,
     host,
     port,
-    proxyHost: pr.proxy_host,
+    proxyHost,
     expirationTime: pr.expiration_time || null,
     keepaliveSeconds: Number(pr.keepalive_seconds) || 0,
   }
@@ -282,12 +313,24 @@ export async function listActiveProxies(token, opts = {}) {
       token,
       ...opts,
     })
-    if (status < 200 || status >= 300 || !Array.isArray(data?.clients)) return []
-    return data.clients
-      .map((c) => ({
-        clientId: typeof c?.client_id === 'string' ? c.client_id : '',
-        description: typeof c?.description === 'string' ? c.description : '',
-      }))
+    if (status < 200 || status >= 300 || !data || typeof data !== 'object') return []
+    const rawList = Array.isArray(data.clients)
+      ? data.clients
+      : (Array.isArray(data.proxy_clients)
+          ? data.proxy_clients
+          : (Array.isArray(data.proxies) ? data.proxies : []))
+    return rawList
+      .map((c) => {
+        const inner = c?.proxy_client && typeof c.proxy_client === 'object' ? c.proxy_client : c
+        return {
+          clientId: typeof inner?.client_id === 'string'
+            ? inner.client_id
+            : (typeof c?.client_id === 'string' ? c.client_id : ''),
+          description: typeof inner?.description === 'string'
+            ? inner.description
+            : (typeof c?.description === 'string' ? c.description : ''),
+        }
+      })
       .filter((c) => c.clientId)
   } catch {
     return []
