@@ -291,6 +291,115 @@ export async function probeExitIpViaBridge(bridgeUrlStr, timeoutMs = 12_000) {
   return { ...cfInfo, latencyMs: Date.now() - cfStarted }
 }
 
+/**
+ * Parses JSON from https://my.ippure.com/v1/info.
+ * @param {string} body
+ */
+export function parseIpPureJson(body) {
+  try {
+    const data = JSON.parse(body)
+    if (!data || typeof data !== 'object' || typeof data.ip !== 'string' || !data.ip) return null
+    const fraudScore = typeof data.fraudScore === 'number' && Number.isFinite(data.fraudScore)
+      ? Math.max(0, Math.min(100, Math.round(data.fraudScore)))
+      : null
+    const isResidential = typeof data.isResidential === 'boolean' ? data.isResidential : null
+    const isBroadcast = typeof data.isBroadcast === 'boolean' ? data.isBroadcast : null
+    const asnPart = data.asn ? `AS${data.asn}` : ''
+    const orgPart = typeof data.asOrganization === 'string' ? data.asOrganization.trim() : ''
+    const org = [asnPart, orgPart].filter(Boolean).join(' ')
+    return {
+      ip: data.ip,
+      country: typeof data.countryCode === 'string' ? data.countryCode.toUpperCase() : '',
+      city: typeof data.city === 'string' ? data.city : '',
+      region: typeof data.region === 'string' ? data.region : '',
+      org,
+      fraudScore,
+      isResidential,
+      isBroadcast,
+      source: 'ippure',
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Classifies an exit IP into a purity tier (inspired by free-home-line's 4-tier gate):
+ *  - pristine: residential & score <= 10
+ *  - clean:    residential & score <= 20
+ *  - usable:   residential & score <= 35
+ *  - risky:    datacenter/hosting/proxy OR score > 35
+ *  - unknown:  reputation measurement unavailable (never treated as clean)
+ */
+export function classifyIpPurity(info = {}) {
+  const score = typeof info?.fraudScore === 'number' && Number.isFinite(info.fraudScore)
+    ? Math.max(0, Math.min(100, Math.round(info.fraudScore)))
+    : null
+  const residential = typeof info?.isResidential === 'boolean' ? info.isResidential : null
+  const datacenter = residential === false || info?.hosting === true || info?.proxy === true
+  if (datacenter) {
+    return { tier: 'risky', label: 'Datacenter', residential: false, datacenter: true, score }
+  }
+  if (score === null) {
+    return { tier: 'unknown', label: 'Unknown', residential, datacenter: false, score: null }
+  }
+  if (score <= 10) return { tier: 'pristine', label: 'Pristine', residential: residential !== false, datacenter: false, score }
+  if (score <= 20) return { tier: 'clean', label: 'Clean', residential: residential !== false, datacenter: false, score }
+  if (score <= 35) return { tier: 'usable', label: 'Usable', residential: residential !== false, datacenter: false, score }
+  return { tier: 'risky', label: 'Risky', residential, datacenter: false, score }
+}
+
+/**
+ * Strict gate check: unknown/unreachable measurements never silently pass.
+ */
+export function meetsPurityGate(info, options = {}) {
+  const maxScore = typeof options.maxScore === 'number' && Number.isFinite(options.maxScore)
+    ? Math.max(0, Math.min(100, options.maxScore))
+    : 20
+  const requireResidential = options.requireResidential !== false
+  const purity = info?.purity || classifyIpPurity(info)
+  if (purity.datacenter) return false
+  if (requireResidential && purity.residential !== true) return false
+  if (purity.score === null) return false
+  return purity.score <= maxScore
+}
+
+/**
+ * Probes exit IP + residential purity reputation through the local HTTP proxy bridge.
+ * Primary: https://my.ippure.com/v1/info (single fast JSON call with fraudScore + isResidential).
+ * Fallback: probeExitIpViaBridge (ipinfo.io / Cloudflare trace) with `tier: 'unknown'`.
+ */
+export async function probeExitReputationViaBridge(bridgeUrlStr, timeoutMs = 12_000) {
+  const startedAt = Date.now()
+  try {
+    const body = await httpsGetViaBridge(
+      bridgeUrlStr,
+      { host: 'my.ippure.com', path: '/v1/info', accept: 'application/json' },
+      timeoutMs,
+    )
+    const parsed = parseIpPureJson(body)
+    if (parsed) {
+      const purity = classifyIpPurity(parsed)
+      return {
+        ...parsed,
+        purity,
+        latencyMs: Date.now() - startedAt,
+      }
+    }
+  } catch (err) {
+    if (/Proxy bridge returned HTTP 502/i.test(String(err?.message || ''))) {
+      throw err
+    }
+  }
+  const basic = await probeExitIpViaBridge(bridgeUrlStr, timeoutMs)
+  return {
+    ...basic,
+    fraudScore: null,
+    isResidential: null,
+    purity: classifyIpPurity({}),
+  }
+}
+
 export function isClientExpired(client, skewMs = 120_000) {
   if (!client || !client.host || !client.port) return true
   if (!client.expirationTime) return false
@@ -348,13 +457,25 @@ export function apply(ctx) {
     activeClient: null,
     favorites: [],
     recentLocations: [],
+    autoHeal: false,
+    autoHealMaxScore: 20,
+    lastHeal: null,
+    lastReputation: null,
   }
   let locationsCache = { fetchedAt: 0, items: [] }
   let balanceCache = { fetchedAt: 0, value: null }
   let busy = Promise.resolve()
+  let lockActive = false
 
   const withLock = (fn) => {
-    const next = busy.then(fn, fn)
+    const next = busy.then(async () => {
+      lockActive = true
+      try {
+        return await fn()
+      } finally {
+        lockActive = false
+      }
+    })
     busy = next.then(() => {}, () => {})
     return next
   }
@@ -375,6 +496,12 @@ export function apply(ctx) {
         recentLocations: Array.isArray(loaded.recentLocations)
           ? loaded.recentLocations.map(sanitizeLocation).filter((l) => l.key !== 'best_available').slice(0, MAX_RECENT_LOCATIONS)
           : [],
+        autoHeal: Boolean(loaded.autoHeal),
+        autoHealMaxScore: typeof loaded.autoHealMaxScore === 'number' && Number.isFinite(loaded.autoHealMaxScore)
+          ? Math.max(5, Math.min(50, Math.round(loaded.autoHealMaxScore)))
+          : 20,
+        lastHeal: loaded.lastHeal && typeof loaded.lastHeal === 'object' ? loaded.lastHeal : null,
+        lastReputation: loaded.lastReputation && typeof loaded.lastReputation === 'object' ? loaded.lastReputation : null,
       }
     }
     await pushStateToBridge()
@@ -425,6 +552,10 @@ export function apply(ctx) {
       location: state.location || BEST_AVAILABLE_LOCATION,
       favorites: state.favorites || [],
       recentLocations: state.recentLocations || [],
+      autoHeal: Boolean(state.autoHeal),
+      autoHealMaxScore: state.autoHealMaxScore ?? 20,
+      lastHeal: state.lastHeal || null,
+      lastReputation: state.lastReputation || null,
       balance: balance || null,
       activeClient: state.activeClient
         ? {
@@ -779,6 +910,165 @@ export function apply(ctx) {
     },
   })
 
+  async function provisionFreshExit(targetLocation) {
+    const previousClient = state.activeClient
+    let nextClient
+    let releasedPrevious = false
+
+    try {
+      nextClient = await provisionHostedProxy(auth.token, targetLocation)
+    } catch (err) {
+      if (err?.clientLimit) {
+        if (previousClient?.clientId) {
+          await removeHostedClient(auth.token, previousClient.clientId)
+          releasedPrevious = true
+          nextClient = await provisionHostedProxy(auth.token, targetLocation)
+        } else {
+          const active = await listActiveProxies(auth.token)
+          const orphaned = active.filter((c) => c.description === 'dsh-urnetwork-proxy')
+          if (orphaned.length > 0) {
+            for (const item of orphaned) {
+              await removeHostedClient(auth.token, item.clientId)
+            }
+            nextClient = await provisionHostedProxy(auth.token, targetLocation)
+          } else {
+            throw err
+          }
+        }
+      } else {
+        throw err
+      }
+    }
+
+    state = {
+      ...state,
+      enabled: true,
+      location: targetLocation,
+      activeClient: nextClient,
+      recentLocations: pushRecentLocation(state.recentLocations, targetLocation),
+    }
+    await saveState()
+    const bridgeInfo = await pushStateToBridge()
+
+    if (!releasedPrevious && previousClient?.clientId && previousClient.clientId !== nextClient.clientId) {
+      void removeHostedClient(auth.token, previousClient.clientId)
+    }
+    return bridgeInfo
+  }
+
+  async function cleanRotateLocked(targetLocation, options = {}) {
+    const maxScore = typeof options.maxScore === 'number' && Number.isFinite(options.maxScore)
+      ? Math.max(5, Math.min(50, Math.round(options.maxScore)))
+      : (state.autoHealMaxScore ?? 20)
+    const maxAttempts = typeof options.maxAttempts === 'number' && Number.isFinite(options.maxAttempts)
+      ? Math.max(1, Math.min(10, Math.round(options.maxAttempts)))
+      : 6
+    const requireResidential = options.requireResidential !== false
+    const bridgeUrl = (process.env.DSH_URNETWORK_BRIDGE_URL || process.env.HTTPS_PROXY || '').trim() || null
+
+    const attempts = []
+    let lastBridgeInfo = null
+    let lastRep = null
+    let passed = false
+
+    for (let i = 1; i <= maxAttempts; i += 1) {
+      lastBridgeInfo = await provisionFreshExit(targetLocation)
+      let rep = null
+      let probeErr = ''
+      try {
+        rep = await probeExitReputationViaBridge(bridgeUrl, 10_000)
+      } catch (err) {
+        probeErr = String(err?.message || err)
+      }
+      const okGate = rep !== null && meetsPurityGate(rep, { maxScore, requireResidential })
+      attempts.push({
+        attempt: i,
+        ip: rep?.ip || null,
+        country: rep?.country || '',
+        city: rep?.city || '',
+        org: rep?.org || '',
+        score: rep?.purity?.score ?? null,
+        tier: rep?.purity?.tier || (probeErr ? 'error' : 'unknown'),
+        residential: rep?.purity?.residential ?? null,
+        latencyMs: rep?.latencyMs ?? null,
+        passed: okGate,
+        error: probeErr || undefined,
+      })
+      if (rep) lastRep = rep
+      if (okGate) {
+        passed = true
+        break
+      }
+    }
+
+    if (lastRep) {
+      state.lastReputation = { ...lastRep, checkedAt: new Date().toISOString() }
+      await saveState()
+    }
+    const balance = await getBalance(true).catch(() => balanceCache.value)
+    return {
+      ok: true,
+      passed,
+      maxScore,
+      requireResidential,
+      attempts,
+      exitIp: lastRep,
+      status: publicStatus(lastBridgeInfo, balance),
+    }
+  }
+
+  registerRoute({
+    kind: 'exact',
+    path: '/api/dsh-urnetwork-proxy/clean-rotate',
+    handler: async (req, res) => {
+      if (req.method !== 'POST') {
+        return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+      }
+      if (!admit(req, res)) return
+      await initPromise
+      if (!auth.token) {
+        return sendJson(res, 401, { ok: false, error: 'Sign in with a URnetwork API key or Auth Code first' })
+      }
+      try {
+        const body = await readJsonBody(req)
+        const targetLocation = body.location && typeof body.location === 'object'
+          ? sanitizeLocation(body.location)
+          : (state.location || BEST_AVAILABLE_LOCATION)
+        const result = await withLock(() => cleanRotateLocked(targetLocation, body))
+        sendJson(res, 200, result)
+      } catch (err) {
+        sendJson(res, 502, { ok: false, error: String(err?.message || err) })
+      }
+    },
+  })
+
+  registerRoute({
+    kind: 'exact',
+    path: '/api/dsh-urnetwork-proxy/auto-heal',
+    handler: async (req, res) => {
+      if (req.method !== 'POST') {
+        return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+      }
+      if (!admit(req, res)) return
+      await initPromise
+      try {
+        const body = await readJsonBody(req)
+        const status = await withLock(async () => {
+          state.autoHeal = Boolean(body.enabled)
+          if (typeof body.maxScore === 'number' && Number.isFinite(body.maxScore)) {
+            state.autoHealMaxScore = Math.max(5, Math.min(50, Math.round(body.maxScore)))
+          }
+          await saveState()
+          const bridgeInfo = await bridgeControlRequest('/status', { method: 'GET' })
+          return publicStatus(bridgeInfo)
+        })
+        sendJson(res, 200, status)
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: String(err?.message || err) })
+      }
+    },
+  })
+
   registerRoute({
     kind: 'exact',
     path: '/api/dsh-urnetwork-proxy/ip',
@@ -790,11 +1080,67 @@ export function apply(ctx) {
       await initPromise
       try {
         const bridgeUrl = (process.env.DSH_URNETWORK_BRIDGE_URL || process.env.HTTPS_PROXY || '').trim()
-        const info = await probeExitIpViaBridge(bridgeUrl || null)
+        const info = await probeExitReputationViaBridge(bridgeUrl || null)
+        state.lastReputation = { ...info, checkedAt: new Date().toISOString() }
+        void saveState().catch(() => {})
         sendJson(res, 200, { ok: true, ...info })
       } catch (err) {
         sendJson(res, 502, { ok: false, error: String(err?.message || err) })
       }
     },
   })
+
+  // Background two-strike health patrol: detects dead volunteer residential exits
+  // and automatically rotates to a fresh clean exit when `state.autoHeal` is enabled.
+  const AUTO_HEAL_INTERVAL_MS = 5 * 60_000
+  let healRunning = false
+  const runHealthPatrol = async () => {
+    if (healRunning || lockActive || !state.enabled || !state.autoHeal || !auth.token) return
+    const bridgeUrl = (process.env.DSH_URNETWORK_BRIDGE_URL || process.env.HTTPS_PROXY || '').trim()
+    if (!bridgeUrl) return
+    healRunning = true
+    try {
+      const probeOnce = () => httpsGetViaBridge(
+        bridgeUrl,
+        { host: 'www.cloudflare.com', path: '/cdn-cgi/trace', accept: 'text/plain' },
+        8_000,
+      )
+      try {
+        await probeOnce()
+        return
+      } catch {
+        // Two-strike rule: wait 6s and confirm before rotating so a transient blip never triggers a swap.
+        await new Promise((r) => setTimeout(r, 6_000))
+        if (!state.enabled || !state.autoHeal || lockActive) return
+        try {
+          await probeOnce()
+          return
+        } catch (secondErr) {
+          const reason = String(secondErr?.message || secondErr)
+          ctx.logger?.warn?.(`[dsh-urnetwork-proxy] auto-heal triggered after 2 failed probes: ${reason}`)
+          const outcome = await withLock(() => cleanRotateLocked(
+            state.location || BEST_AVAILABLE_LOCATION,
+            { maxScore: state.autoHealMaxScore ?? 20, maxAttempts: 3, requireResidential: true },
+          ))
+          state.lastHeal = {
+            at: new Date().toISOString(),
+            reason,
+            ok: true,
+            passed: outcome.passed,
+            ip: outcome.exitIp?.ip || null,
+            tier: outcome.exitIp?.purity?.tier || 'unknown',
+          }
+          await saveState()
+        }
+      }
+    } catch (err) {
+      ctx.logger?.warn?.(`[dsh-urnetwork-proxy] auto-heal failed: ${String(err?.message || err)}`)
+    } finally {
+      healRunning = false
+    }
+  }
+
+  const patrolTimer = setInterval(() => { void runHealthPatrol() }, AUTO_HEAL_INTERVAL_MS)
+  if (typeof patrolTimer.unref === 'function') patrolTimer.unref()
+  disposers.push(() => clearInterval(patrolTimer))
 }

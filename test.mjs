@@ -10,7 +10,16 @@ import {
   provisionHostedProxy,
   removeHostedClient,
 } from './urnetwork-api.js'
-import { isClientExpired, parseCloudflareTrace, parseIpInfoJson, pushRecentLocation, toggleFavoriteLocation } from './index.js'
+import {
+  classifyIpPurity,
+  isClientExpired,
+  meetsPurityGate,
+  parseCloudflareTrace,
+  parseIpInfoJson,
+  parseIpPureJson,
+  pushRecentLocation,
+  toggleFavoriteLocation,
+} from './index.js'
 
 test('parseIpInfoJson and parseCloudflareTrace parse country and city cleanly', () => {
   const ipinfo = parseIpInfoJson(JSON.stringify({
@@ -156,4 +165,51 @@ test('URnetwork API client calls login, locations, balance, provision (SNI host)
   } finally {
     await new Promise((resolve) => server.close(resolve))
   }
+})
+
+test('parseIpPureJson parses IPPure v1 response cleanly', () => {
+  const res = parseIpPureJson(JSON.stringify({
+    ip: '85.105.12.34',
+    fraudScore: 7,
+    isResidential: true,
+    isBroadcast: false,
+    countryCode: 'tr',
+    city: 'Istanbul',
+    region: 'Istanbul',
+    asn: 9121,
+    asOrganization: 'Turk Telekom',
+  }))
+  assert.equal(res.ip, '85.105.12.34')
+  assert.equal(res.fraudScore, 7)
+  assert.equal(res.isResidential, true)
+  assert.equal(res.country, 'TR')
+  assert.equal(res.city, 'Istanbul')
+  assert.equal(res.org, 'AS9121 Turk Telekom')
+  assert.equal(parseIpPureJson('not-json'), null)
+})
+
+test('classifyIpPurity and meetsPurityGate enforce residential 4-tier thresholds', () => {
+  const pristine = classifyIpPurity({ fraudScore: 6, isResidential: true })
+  assert.equal(pristine.tier, 'pristine')
+  assert.equal(meetsPurityGate({ purity: pristine }, { maxScore: 20 }), true)
+
+  const clean = classifyIpPurity({ fraudScore: 18, isResidential: true })
+  assert.equal(clean.tier, 'clean')
+  assert.equal(meetsPurityGate({ purity: clean }, { maxScore: 20 }), true)
+  assert.equal(meetsPurityGate({ purity: clean }, { maxScore: 10 }), false)
+
+  const usable = classifyIpPurity({ fraudScore: 30, isResidential: true })
+  assert.equal(usable.tier, 'usable')
+  assert.equal(meetsPurityGate({ purity: usable }, { maxScore: 20 }), false)
+  assert.equal(meetsPurityGate({ purity: usable }, { maxScore: 35 }), true)
+
+  const dc = classifyIpPurity({ fraudScore: 5, isResidential: false })
+  assert.equal(dc.tier, 'risky')
+  assert.equal(dc.datacenter, true)
+  assert.equal(meetsPurityGate({ purity: dc }, { maxScore: 50 }), false)
+
+  // Unknown measurement must never silently pass the purity gate.
+  const unknown = classifyIpPurity({})
+  assert.equal(unknown.tier, 'unknown')
+  assert.equal(meetsPurityGate({ purity: unknown }, { maxScore: 50 }), false)
 })

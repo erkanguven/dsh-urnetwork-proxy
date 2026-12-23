@@ -404,6 +404,89 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const handleCleanRotate = async () => {
+        if (busy) return
+        setBusy('clean')
+        setError('')
+        setNotice('')
+        try {
+          const res = await apiFetch('/clean-rotate', {
+            method: 'POST',
+            body: JSON.stringify({
+              location: status?.location || BEST_AVAILABLE,
+              maxScore: status?.autoHealMaxScore ?? 20,
+              maxAttempts: 6,
+              requireResidential: true,
+            }),
+          })
+          if (res?.status) {
+            setStatus(res.status)
+            setSharedStatus(res.status)
+          }
+          if (res?.exitIp) setExitIp(res.exitIp)
+          const tried = Array.isArray(res?.attempts) ? res.attempts.length : 1
+          const scoreTxt = res?.exitIp?.purity?.score !== null && res?.exitIp?.purity?.score !== undefined
+            ? `Score ${res.exitIp.purity.score}`
+            : 'Score N/A'
+          const labelTxt = res?.exitIp?.purity?.label || 'Unknown'
+          if (res?.passed) {
+            setNotice(`Clean residential IP found on attempt ${tried} (${scoreTxt} · ${labelTxt})`)
+          } else {
+            setNotice(`Checked ${tried} exits without hitting <=${res?.maxScore ?? 20}; active exit: ${scoreTxt} · ${labelTxt}`)
+          }
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const handleToggleAutoHeal = async () => {
+        if (busy) return
+        setBusy('heal')
+        setError('')
+        try {
+          const nextEnabled = !Boolean(status?.autoHeal)
+          const next = await apiFetch('/auto-heal', {
+            method: 'POST',
+            body: JSON.stringify({ enabled: nextEnabled, maxScore: status?.autoHealMaxScore ?? 20 }),
+          })
+          setStatus(next)
+          setSharedStatus(next)
+          setNotice(nextEnabled ? 'Auto-Heal enabled (checks every 5m, rotates after 2 failed probes)' : 'Auto-Heal disabled')
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const renderPurityBadge = (info) => {
+        const purity = info?.purity
+        if (!purity) return null
+        const colorMap = {
+          pristine: '#16a34a',
+          clean: '#22c55e',
+          usable: '#d97706',
+          risky: '#dc2626',
+          unknown: '#64748b',
+        }
+        const bg = colorMap[purity.tier] || '#64748b'
+        const typeText = purity.datacenter ? 'Datacenter' : (purity.residential === true ? 'Residential' : 'IP')
+        const scoreText = purity.score !== null && purity.score !== undefined ? `Score ${purity.score}` : 'Unscored'
+        return h('span', {
+          style: {
+            padding: '1px 7px',
+            borderRadius: '999px',
+            fontSize: '11px',
+            fontWeight: 600,
+            color: '#fff',
+            background: bg,
+          },
+          title: `IPPure ${typeText} · ${scoreText} (${purity.label})`,
+        }, `${typeText} · ${scoreText} · ${purity.label}`)
+      }
+
       const favoriteKeys = React.useMemo(
         () => new Set((status?.favorites || []).map((f) => f.key)),
         [status?.favorites],
@@ -433,7 +516,8 @@ window.__ModuleLoader__.load({
       const activeKey = status?.location?.key || 'best_available'
       const stats = status?.bridge?.stats || null
       const balance = status?.balance || null
-      const exitLocationLabel = formatExitLocation(exitIp)
+      const effectiveExitIp = exitIp || (isEnabled ? status?.lastReputation : null) || null
+      const exitLocationLabel = formatExitLocation(effectiveExitIp)
 
       const badgeColor = !isEnabled
         ? '#64748b'
@@ -500,6 +584,14 @@ window.__ModuleLoader__.load({
               ? (isEnabled
                   ? [
                       h('button', {
+                        key: 'clean',
+                        type: 'button',
+                        style: buttonStyle('primary', Boolean(busy)),
+                        disabled: Boolean(busy),
+                        onClick: handleCleanRotate,
+                        title: `Screen up to 6 exits for a clean residential IP (IPPure score <= ${status?.autoHealMaxScore ?? 20})`,
+                      }, busy === 'clean' ? 'Screening…' : 'Clean IP'),
+                      h('button', {
                         key: 'rotate',
                         type: 'button',
                         style: buttonStyle('default', Boolean(busy)),
@@ -507,6 +599,20 @@ window.__ModuleLoader__.load({
                         onClick: () => handleConnect(status?.location || BEST_AVAILABLE, true),
                         title: 'Get a new exit IP in the current location',
                       }, busy === 'rotate' ? 'Rotating…' : 'Rotate IP'),
+                      h('button', {
+                        key: 'heal',
+                        type: 'button',
+                        style: {
+                          ...buttonStyle('default', Boolean(busy)),
+                          borderColor: status?.autoHeal ? '#16a34a' : undefined,
+                          color: status?.autoHeal ? '#16a34a' : undefined,
+                        },
+                        disabled: Boolean(busy),
+                        onClick: handleToggleAutoHeal,
+                        title: status?.lastHeal?.at
+                          ? `Auto-Heal: ${status.autoHeal ? 'ON' : 'OFF'} · Last heal: ${status.lastHeal.at}`
+                          : 'Automatically detect dead exits (2 failed probes) and rotate to a clean residential IP',
+                      }, `Auto-Heal: ${status?.autoHeal ? 'ON' : 'OFF'}`),
                       h('button', {
                         key: 'off',
                         type: 'button',
@@ -562,7 +668,7 @@ window.__ModuleLoader__.load({
           : null,
 
         // Single-Row Telemetry & Exit IP Card
-        (stats || exitIp)
+        (stats || effectiveExitIp)
           ? h('div', { style: cardStyle({ flexShrink: 0 }) },
               stats
                 ? h('div', {
@@ -613,18 +719,21 @@ window.__ModuleLoader__.load({
                   fontSize: '12px',
                 },
               },
-                exitIp
-                  ? h('div', { style: { display: 'flex', gap: '14px', flexWrap: 'wrap', alignItems: 'center' } },
-                      h('span', null, h('strong', null, 'IP: '), exitIp.ip || 'unknown'),
+                effectiveExitIp
+                  ? h('div', { style: { display: 'flex', gap: '12px', flexWrap: 'wrap', alignItems: 'center' } },
+                      h('span', null, h('strong', null, 'IP: '), effectiveExitIp.ip || 'unknown'),
+                      renderPurityBadge(effectiveExitIp),
                       exitLocationLabel
                         ? h('span', null, h('strong', null, 'Location: '), exitLocationLabel)
                         : null,
-                      exitIp.org
-                        ? h('span', { style: { opacity: 0.72 } }, exitIp.org)
+                      effectiveExitIp.org
+                        ? h('span', { style: { opacity: 0.72 } }, effectiveExitIp.org)
                         : null,
-                      h('span', null, h('strong', null, 'Latency: '), `${exitIp.latencyMs} ms`),
+                      effectiveExitIp.latencyMs !== undefined && effectiveExitIp.latencyMs !== null
+                        ? h('span', null, h('strong', null, 'Latency: '), `${effectiveExitIp.latencyMs} ms`)
+                        : null,
                     )
-                  : h('span', { style: { opacity: 0.58 } }, 'Click "Check Exit IP" to verify live IP & country.'),
+                  : h('span', { style: { opacity: 0.58 } }, 'Click "Check Exit IP" to verify live IP, purity score & country.'),
                 stats
                   ? h('button', {
                       type: 'button',
