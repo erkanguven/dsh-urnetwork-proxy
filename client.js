@@ -76,6 +76,45 @@ window.__ModuleLoader__.load({
       return parts.join(', ')
     }
 
+    function detectDarkTheme() {
+      try {
+        const root = document.documentElement
+        const attr = (root?.getAttribute('data-theme') || document.body?.getAttribute('data-theme') || '').toLowerCase()
+        if (attr === 'dark') return true
+        if (attr === 'light') return false
+        if (root?.classList?.contains('dark') || document.body?.classList?.contains('dark')) return true
+        if (root?.classList?.contains('light') || document.body?.classList?.contains('light')) return false
+        const bg = getComputedStyle(document.body || root).backgroundColor || ''
+        const m = bg.match(/rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)/)
+        if (m) {
+          const lum = 0.299 * Number(m[1]) + 0.587 * Number(m[2]) + 0.114 * Number(m[3])
+          return lum < 128
+        }
+        return Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)
+      } catch {
+        return true
+      }
+    }
+
+    function getPurityPalette(isDark) {
+      if (isDark) {
+        return {
+          pristine: { bg: 'rgba(34,197,94,0.18)', border: 'rgba(74,222,128,0.45)', fg: '#86efac', icon: '✓' },
+          clean: { bg: 'rgba(34,197,94,0.15)', border: 'rgba(74,222,128,0.38)', fg: '#bbf7d0', icon: '✓' },
+          usable: { bg: 'rgba(234,179,8,0.18)', border: 'rgba(250,204,21,0.45)', fg: '#fde047', icon: '~' },
+          risky: { bg: 'rgba(249,115,22,0.2)', border: 'rgba(251,146,60,0.48)', fg: '#fdba74', icon: '⚠' },
+          unknown: { bg: 'rgba(148,163,184,0.16)', border: 'rgba(148,163,184,0.38)', fg: '#cbd5e1', icon: '?' },
+        }
+      }
+      return {
+        pristine: { bg: 'rgba(22,163,74,0.14)', border: 'rgba(22,163,74,0.38)', fg: '#166534', icon: '✓' },
+        clean: { bg: 'rgba(34,197,94,0.14)', border: 'rgba(34,197,94,0.38)', fg: '#15803d', icon: '✓' },
+        usable: { bg: 'rgba(234,179,8,0.16)', border: 'rgba(202,138,4,0.42)', fg: '#854d0e', icon: '~' },
+        risky: { bg: 'rgba(234,88,12,0.14)', border: 'rgba(234,88,12,0.42)', fg: '#9a3412', icon: '⚠' },
+        unknown: { bg: 'rgba(148,163,184,0.18)', border: 'rgba(148,163,184,0.4)', fg: '#475569', icon: '?' },
+      }
+    }
+
     function GlobeIcon({ size = 18, dotColor = null }) {
       return h('span', {
         style: {
@@ -483,19 +522,38 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const [isDarkTheme, setIsDarkTheme] = React.useState(detectDarkTheme)
+      React.useEffect(() => {
+        const update = () => setIsDarkTheme(detectDarkTheme())
+        update()
+        const obs = typeof MutationObserver !== 'undefined'
+          ? new MutationObserver(update)
+          : null
+        if (obs && document.documentElement) {
+          obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class'] })
+        }
+        if (obs && document.body) {
+          obs.observe(document.body, { attributes: true, attributeFilter: ['data-theme', 'class'] })
+        }
+        const mq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null
+        if (mq && mq.addEventListener) mq.addEventListener('change', update)
+        return () => {
+          if (obs) obs.disconnect()
+          if (mq && mq.removeEventListener) mq.removeEventListener('change', update)
+        }
+      }, [])
+
+      const purityPalette = React.useMemo(() => getPurityPalette(isDarkTheme), [isDarkTheme])
+
       const renderPurityBadge = (info) => {
         const purity = info?.purity
         if (!purity) return null
-        const styleMap = {
-          pristine: { bg: 'rgba(134,239,172,0.28)', border: 'rgba(74,222,128,0.75)', fg: '#166534', icon: '✓' },
-          clean: { bg: 'rgba(187,247,208,0.32)', border: 'rgba(74,222,128,0.65)', fg: '#15803d', icon: '✓' },
-          usable: { bg: 'rgba(254,240,138,0.32)', border: 'rgba(234,179,8,0.6)', fg: '#a16207', icon: '~' },
-          risky: { bg: 'rgba(254,215,170,0.35)', border: 'rgba(234,88,12,0.6)', fg: '#c2410c', icon: '⚠' },
-          unknown: { bg: 'rgba(148,163,184,0.2)', border: 'rgba(148,163,184,0.45)', fg: '#475569', icon: '?' },
-        }
-        const st = styleMap[purity.tier] || styleMap.unknown
+        const st = purityPalette[purity.tier] || purityPalette.unknown
         const typeText = purity.datacenter ? 'Datacenter' : (purity.residential === true ? 'Residential' : 'IP')
         const scoreText = purity.score !== null && purity.score !== undefined ? `Risk ${purity.score}/100` : 'Unscored'
+        const labelText = purity.label || 'Unknown'
+        const parts = [typeText, scoreText]
+        if (labelText.toLowerCase() !== typeText.toLowerCase()) parts.push(labelText)
         return h('span', {
           style: {
             display: 'inline-flex',
@@ -505,12 +563,13 @@ window.__ModuleLoader__.load({
             borderRadius: '999px',
             fontSize: '11px',
             fontWeight: 600,
+            whiteSpace: 'nowrap',
             color: st.fg,
             background: st.bg,
             border: `1px solid ${st.border}`,
           },
           title: 'IPPure Fraud Risk (lower is cleaner): 0–10 Pristine · 11–20 Clean · 21–35 Usable · >35 or Datacenter Risky',
-        }, `${st.icon} ${typeText} · ${scoreText} · ${purity.label}`)
+        }, `${st.icon} ${parts.join(' · ')}`)
       }
 
       const favoriteKeys = React.useMemo(
@@ -780,25 +839,46 @@ window.__ModuleLoader__.load({
               // Compact Risk scale legend + toggle for Clean IP screening attempts list
               h('div', {
                 style: {
-                  marginTop: '6px',
+                  marginTop: '8px',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
                   gap: '8px',
                   flexWrap: 'wrap',
                   fontSize: '11px',
-                  opacity: 0.72,
                 },
               },
-                h('span', null,
-                  'IPPure Fraud Risk (lower = cleaner): ',
-                  h('strong', { style: { color: '#15803d', background: 'rgba(134,239,172,0.28)', padding: '0 4px', borderRadius: '4px' } }, '✓ 0–10 Pristine'),
-                  ' · ',
-                  h('strong', { style: { color: '#15803d', background: 'rgba(187,247,208,0.32)', padding: '0 4px', borderRadius: '4px' } }, '✓ 11–20 Clean'),
-                  ' · ',
-                  h('strong', { style: { color: '#a16207', background: 'rgba(254,240,138,0.32)', padding: '0 4px', borderRadius: '4px' } }, '~ 21–35 Usable'),
-                  ' · ',
-                  h('strong', { style: { color: '#c2410c', background: 'rgba(254,215,170,0.35)', padding: '0 4px', borderRadius: '4px' } }, '⚠ 36+ / Datacenter Risky'),
+                h('span', {
+                  style: {
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: '5px',
+                  },
+                },
+                  h('span', { style: { opacity: 0.72 } }, 'IPPure Fraud Risk (lower = cleaner):'),
+                  ...[
+                    { key: 'pristine', text: '✓ 0–10 Pristine' },
+                    { key: 'clean', text: '✓ 11–20 Clean' },
+                    { key: 'usable', text: '~ 21–35 Usable' },
+                    { key: 'risky', text: '⚠ 36+ / Datacenter Risky' },
+                  ].map((item) => {
+                    const st = purityPalette[item.key]
+                    return h('span', {
+                      key: item.key,
+                      style: {
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        padding: '1px 7px',
+                        borderRadius: '999px',
+                        fontWeight: 600,
+                        whiteSpace: 'nowrap',
+                        color: st.fg,
+                        background: st.bg,
+                        border: `1px solid ${st.border}`,
+                      },
+                    }, item.text)
+                  }),
                 ),
                 (cleanLog || status?.lastCleanRun)?.attempts?.length
                   ? h('button', {
@@ -811,7 +891,7 @@ window.__ModuleLoader__.load({
                         color: 'inherit',
                         fontSize: '11px',
                         cursor: 'pointer',
-                        padding: '1px 8px',
+                        padding: '2px 9px',
                       },
                     }, `${showCleanLog ? '▾' : '▸'} Screening log (${(cleanLog || status.lastCleanRun).attempts.length})`)
                   : null,
@@ -837,6 +917,9 @@ window.__ModuleLoader__.load({
                       const actTag = a.action === 'check_current'
                         ? 'Current'
                         : (a.action === 'new_proxy' ? 'New proxy' : '')
+                      const scoreColor = a.passed
+                        ? purityPalette.pristine.fg
+                        : (a.tier === 'usable' ? purityPalette.usable.fg : purityPalette.risky.fg)
                       return h('div', {
                         key: `att-${a.attempt}-${a.ip || 'err'}`,
                         style: {
@@ -844,20 +927,24 @@ window.__ModuleLoader__.load({
                           alignItems: 'center',
                           gap: '8px',
                           flexWrap: 'wrap',
-                          padding: '2px 4px',
+                          padding: '3px 5px',
                           borderRadius: '5px',
-                          background: a.passed ? 'rgba(134,239,172,0.22)' : 'transparent',
+                          background: a.passed ? 'rgba(34,197,94,0.16)' : 'transparent',
                         },
                       },
                         h('span', { style: { fontWeight: 600, minWidth: '22px', opacity: 0.7 } }, `#${a.attempt}`),
                         actTag
                           ? h('span', {
                               style: {
+                                display: 'inline-flex',
+                                alignItems: 'center',
                                 fontSize: '10.5px',
-                                padding: '0 5px',
-                                borderRadius: '4px',
-                                background: 'rgba(127,127,127,0.16)',
-                                opacity: 0.85,
+                                fontWeight: 600,
+                                padding: '1px 7px',
+                                borderRadius: '999px',
+                                whiteSpace: 'nowrap',
+                                background: 'rgba(148,163,184,0.16)',
+                                border: '1px solid rgba(148,163,184,0.3)',
                               },
                             }, actTag)
                           : null,
@@ -865,7 +952,7 @@ window.__ModuleLoader__.load({
                         h('span', {
                           style: {
                             fontWeight: 600,
-                            color: a.passed ? '#166534' : (a.tier === 'usable' ? '#a16207' : '#c2410c'),
+                            color: scoreColor,
                             minWidth: '92px',
                           },
                         }, a.score !== null && a.score !== undefined ? `Risk ${a.score}/100` : (a.error ? 'Error' : 'Unscored')),
@@ -876,7 +963,7 @@ window.__ModuleLoader__.load({
                           style: {
                             marginLeft: 'auto',
                             fontWeight: 600,
-                            color: a.passed ? '#166534' : '#c2410c',
+                            color: a.passed ? purityPalette.pristine.fg : purityPalette.risky.fg,
                           },
                         }, a.passed ? '✓ Selected' : '⚠ Skipped'),
                       )
