@@ -477,11 +477,11 @@ window.__ModuleLoader__.load({
         const purity = info?.purity
         if (!purity) return null
         const styleMap = {
-          pristine: { bg: 'rgba(22,163,74,0.16)', border: 'rgba(22,163,74,0.45)', fg: '#15803d' },
-          clean: { bg: 'rgba(34,197,94,0.16)', border: 'rgba(34,197,94,0.45)', fg: '#15803d' },
-          usable: { bg: 'rgba(217,119,6,0.16)', border: 'rgba(217,119,6,0.45)', fg: '#b45309' },
-          risky: { bg: 'rgba(220,38,38,0.16)', border: 'rgba(220,38,38,0.45)', fg: '#b91c1c' },
-          unknown: { bg: 'rgba(100,116,139,0.16)', border: 'rgba(100,116,139,0.4)', fg: '#475569' },
+          pristine: { bg: 'rgba(134,239,172,0.28)', border: 'rgba(74,222,128,0.75)', fg: '#166534', icon: '✓' },
+          clean: { bg: 'rgba(187,247,208,0.32)', border: 'rgba(74,222,128,0.65)', fg: '#15803d', icon: '✓' },
+          usable: { bg: 'rgba(254,240,138,0.32)', border: 'rgba(234,179,8,0.6)', fg: '#a16207', icon: '~' },
+          risky: { bg: 'rgba(254,215,170,0.35)', border: 'rgba(234,88,12,0.6)', fg: '#c2410c', icon: '⚠' },
+          unknown: { bg: 'rgba(148,163,184,0.2)', border: 'rgba(148,163,184,0.45)', fg: '#475569', icon: '?' },
         }
         const st = styleMap[purity.tier] || styleMap.unknown
         const typeText = purity.datacenter ? 'Datacenter' : (purity.residential === true ? 'Residential' : 'IP')
@@ -490,7 +490,8 @@ window.__ModuleLoader__.load({
           style: {
             display: 'inline-flex',
             alignItems: 'center',
-            padding: '2px 8px',
+            gap: '4px',
+            padding: '2px 9px',
             borderRadius: '999px',
             fontSize: '11px',
             fontWeight: 600,
@@ -498,8 +499,8 @@ window.__ModuleLoader__.load({
             background: st.bg,
             border: `1px solid ${st.border}`,
           },
-          title: `IPPure Fraud Risk (lower is cleaner): 0–10 Pristine · 11–20 Clean · 21–35 Usable · >35 or Datacenter Risky`,
-        }, `${typeText} · ${scoreText} · ${purity.label}`)
+          title: 'IPPure Fraud Risk (lower is cleaner): 0–10 Pristine · 11–20 Clean · 21–35 Usable · >35 or Datacenter Risky',
+        }, `${st.icon} ${typeText} · ${scoreText} · ${purity.label}`)
       }
 
       const favoriteKeys = React.useMemo(
@@ -781,13 +782,13 @@ window.__ModuleLoader__.load({
               },
                 h('span', null,
                   'IPPure Fraud Risk (lower = cleaner): ',
-                  h('strong', { style: { color: '#15803d' } }, '0–10 Pristine'),
+                  h('strong', { style: { color: '#15803d', background: 'rgba(134,239,172,0.28)', padding: '0 4px', borderRadius: '4px' } }, '✓ 0–10 Pristine'),
                   ' · ',
-                  h('strong', { style: { color: '#15803d' } }, '11–20 Clean'),
+                  h('strong', { style: { color: '#15803d', background: 'rgba(187,247,208,0.32)', padding: '0 4px', borderRadius: '4px' } }, '✓ 11–20 Clean'),
                   ' · ',
-                  h('strong', { style: { color: '#b45309' } }, '21–35 Usable'),
+                  h('strong', { style: { color: '#a16207', background: 'rgba(254,240,138,0.32)', padding: '0 4px', borderRadius: '4px' } }, '~ 21–35 Usable'),
                   ' · ',
-                  h('strong', { style: { color: '#b91c1c' } }, '36+ / Datacenter Risky'),
+                  h('strong', { style: { color: '#c2410c', background: 'rgba(254,215,170,0.35)', padding: '0 4px', borderRadius: '4px' } }, '⚠ 36+ / Datacenter Risky'),
                 ),
                 (cleanLog || status?.lastCleanRun)?.attempts?.length
                   ? h('button', {
@@ -832,7 +833,7 @@ window.__ModuleLoader__.load({
                           flexWrap: 'wrap',
                           padding: '2px 4px',
                           borderRadius: '5px',
-                          background: a.passed ? 'rgba(22,163,74,0.08)' : 'transparent',
+                          background: a.passed ? 'rgba(134,239,172,0.22)' : 'transparent',
                         },
                       },
                         h('span', { style: { fontWeight: 600, minWidth: '22px', opacity: 0.7 } }, `#${a.attempt}`),
@@ -840,7 +841,7 @@ window.__ModuleLoader__.load({
                         h('span', {
                           style: {
                             fontWeight: 600,
-                            color: a.passed ? '#15803d' : (a.tier === 'usable' ? '#b45309' : '#b91c1c'),
+                            color: a.passed ? '#166534' : (a.tier === 'usable' ? '#a16207' : '#c2410c'),
                             minWidth: '92px',
                           },
                         }, a.score !== null && a.score !== undefined ? `Risk ${a.score}/100` : (a.error ? 'Error' : 'Unscored')),
@@ -851,9 +852,9 @@ window.__ModuleLoader__.load({
                           style: {
                             marginLeft: 'auto',
                             fontWeight: 600,
-                            color: a.passed ? '#15803d' : '#b91c1c',
+                            color: a.passed ? '#166534' : '#c2410c',
                           },
-                        }, a.passed ? '✓ Selected' : '✗ Skipped'),
+                        }, a.passed ? '✓ Selected' : '⚠ Skipped'),
                       ),
                     ),
                   )
